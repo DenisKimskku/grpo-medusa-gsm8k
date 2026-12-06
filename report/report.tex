@@ -1,5 +1,9 @@
 % Final project report. Build: TECTONIC_CACHE_DIR=... tectonic report/report.tex
 % Limit: 4-8 pages, 11pt main text. Page budget per section is given in the comments; do not exceed it.
+% Conventions of this file:
+%   * every number is followed by a comment "% src:" naming the file it was read from ($A = $P2_ARTIFACTS);
+%   * \todo{...} marks a result or a decision that does not exist yet; "% fill:" says where the value will come from;
+%   * \figtodo{width}{height}{text} reserves the space of a figure that report/make_figures.py will write.
 \documentclass[11pt]{article}
 \usepackage[margin=1in]{geometry}
 \usepackage{amsmath,amssymb,booktabs,graphicx,xcolor,caption,subcaption,enumitem,microtype,multirow}
@@ -7,10 +11,24 @@
 \setlist{nosep,leftmargin=*}
 \captionsetup{font=small,skip=4pt}
 \newcommand{\todo}[1]{\textcolor{red}{[#1]}}
+\newcommand{\figtodo}[3]{\fbox{\parbox[c][#2][c]{\dimexpr#1-2\fboxsep-2\fboxrule\relax}{\centering\small\todo{#3}}}}
+\newcommand{\hash}{\#\#\#\#}
+% Layout: tighter headings and float spacing; no bonus for a page break before a heading (with \raggedbottom that
+% bonus leaves pages partly empty); floats may fill most of a page.
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{\z@}{-2ex \@plus -.8ex \@minus -.2ex}{1ex \@plus .2ex}{\normalfont\Large\bfseries}}
+\renewcommand\subsection{\@startsection{subsection}{2}{\z@}{-1.6ex \@plus -.6ex \@minus -.2ex}{.7ex \@plus .2ex}{\normalfont\large\bfseries}}
+\renewcommand\paragraph{\@startsection{paragraph}{4}{\z@}{.8ex \@plus .4ex \@minus .2ex}{-.8em}{\normalfont\normalsize\bfseries}}
+\@secpenalty=0
+\makeatother
+\AtBeginDocument{\setlength{\abovedisplayskip}{6pt plus 2pt minus 3pt}\setlength{\belowdisplayskip}{6pt plus 2pt minus 3pt}}
+\renewcommand{\topfraction}{0.9}\renewcommand{\bottomfraction}{0.8}\renewcommand{\textfraction}{0.1}
+\renewcommand{\floatpagefraction}{0.85}\setcounter{topnumber}{3}\setcounter{totalnumber}{4}
+\setlength{\textfloatsep}{10pt plus 2pt minus 2pt}\setlength{\floatsep}{8pt plus 2pt minus 2pt}
 
-\title{\vspace{-1.5em}Math Reasoning with GRPO and Speculative Decoding with Medusa Heads on Qwen3-0.6B\vspace{-0.5em}}
+\title{\vspace{-2.5em}Math Reasoning with GRPO and Speculative Decoding with Medusa Heads on Qwen3-0.6B\vspace{-0.6em}}
 \author{\todo{name} (\todo{student ID})}
-\date{\vspace{-1em}}
+\date{\vspace{-2.2em}}
 
 \begin{document}
 \maketitle
@@ -18,6 +36,8 @@
 % ---------------------------------------------------------------- 0.6 page
 % Required final table (complete GSM8K test set): Original / GRPO (AR) / GRPO + Medusa
 % columns: accuracy, rho, mean tokens, S_calls. Then 3-4 sentences: what was done and the headline numbers.
+% fill: baseline.json, stage1.json (p2.eval.run_eval --subset test --final): summary.accuracy, summary.mean_tokens;
+%       stage2.json (p2.medusa.decode --subset test --final): summary.accuracy, .rho, .mean_tokens, .S_calls
 \begin{table}[h]
 \centering
 \begin{tabular}{lcccc}
@@ -29,9 +49,19 @@ GRPO (AR)      & \todo{} & -- & \todo{} & 1.00 \\
 GRPO + Medusa  & \todo{} & \todo{} & \todo{} & \todo{} \\
 \bottomrule
 \end{tabular}
-\caption{Final results on the complete GSM8K test set (1,319 problems). \todo{settings in one line}}
+\caption{Final results on the complete GSM8K test set (1,319 problems; \todo{thinking mode, cap 2,048 tokens}, greedy,
+one response per problem, float32). $\bar T$ includes thinking tokens; $\rho$ and $S_\text{calls}$: Section~\ref{sec:decode}.}
 \label{tab:main}
 \end{table}
+
+\noindent
+We fine-tuned Qwen3-0.6B on GSM8K with a GRPO implementation written from scratch (LoRA adapters, 20.2~M trainable
+parameters) and then trained future-token heads on the frozen result. % src: 20,185,088, see Section 2.2
+Under an evaluation protocol fixed before training, test accuracy changed from \todo{}\% (original model) to
+\todo{}\% (GRPO). Speculative decoding accepts a proposed token only if it equals the greedy token of the same
+model, so it reproduces the autoregressive output (\todo{$n$} of 1,319 problems differ), with $\rho=\todo{}$\% and
+$S_\text{calls}=\todo{}$. Every checkpoint, threshold and policy was selected on a validation split of the official
+training set.
 
 % ---------------------------------------------------------------- 0.9 page
 \section{Setup}
@@ -39,9 +69,50 @@ GRPO + Medusa  & \todo{} & \todo{} & \todo{} & \todo{} \\
 % why these settings were fixed before training (configs/eval_protocol.yaml);
 % data: split of official train into GRPO / Medusa / validation, near-duplicate rule, excluded problems,
 % MetaMathQA rewordings, leak check.
-\todo{protocol paragraph}
+\paragraph{Model and evaluation protocol.}
+All systems start from \texttt{Qwen/Qwen3-0.6B}~\cite{qwen3} at a pinned revision (\texttt{c1899de}) and are
+evaluated in the same way. % src: p2/common/constants.py BASE_REVISION
+The prompt is one user turn, rendered with the Qwen3 chat template without a system message: the question followed
+by a fixed instruction to solve it step by step and to finish with the final numeric answer on its own line in the
+form ``\hash{} \texttt{<number>}''. % src: p2/common/constants.py PROMPT_SUFFIX, p2/common/prompt.py
+The main line uses thinking mode. Decoding is greedy with one response per problem and ends at a stop token or after
+2,048 generated tokens, thinking tokens included. The model runs in float32 with a fixed batch size of 20, because
+float32 rounding depends on which rows share a batch and can flip a token where two logits are almost tied.
+% src: configs/eval_protocol.yaml (main); p2/eval/run_eval.py docstring; p2/common/fastgen.py docstring
+The parser reads only the text after \texttt{</think>} and takes the first number after the last ``\hash'';
+if there is none, the last number in the last \texttt{\textbackslash boxed\{\}}; otherwise the last number in the
+text. A response that never closes its thinking block has no answer, and a missing answer counts as incorrect.
+% src: p2/common/answer.py
+We report this \emph{lenient} accuracy as the headline and next to it the \emph{strict} accuracy, which accepts only
+the ``\hash'' form. A token count $T$ includes thinking tokens and the stop token. % src: p2/common/results.py
 
-\paragraph{Data.} \todo{split paragraph (numbers from splits/split\_v1.json and the leak-check report)}
+These settings were committed in \texttt{configs/eval\_protocol.yaml} on 2026-12-06, before the first training run,
+so that no evaluation choice could depend on the outcome of training (the batch sizes were added a day later,
+before the validation baselines). % src: git log -- configs/eval_protocol.yaml (7f7b920: 12-06 21:28; c2108c3: 12-07 00:43)
+The file also fixes a non-thinking line (cap 1,024 tokens, batch size 32), trained with the same code as a
+comparison, and the submission rule: the thinking-mode GRPO model is submitted if it beats the original model by at
+least 3 points on validation, otherwise the non-thinking one. Cap sensitivity is reported by cutting every greedy
+output after $N$ tokens and parsing it again, which equals a greedy run with cap $N$.
+% src: configs/eval_protocol.yaml (fallback, cap_sensitivity, submission_rule_min_gain_points); run_eval.accuracy_by_cap
+
+\paragraph{Data.}
+The official test split (1,319 problems) is evaluated in the final runs only. We split the 7,473 official training
+problems~\cite{gsm8k} into 5,153 problems for GRPO, 1,000 reserved for Medusa head training and 1,200 for
+validation; 120 are excluded as near-duplicates of test problems.
+% src: splits/split_v1.json meta.counts
+Two questions are near-duplicates if their TF-IDF cosine similarity over word 1--2-grams (the larger value of the
+raw and the digit-masked text) is at least 0.35, or if the cosine similarity of their \texttt{all-MiniLM-L6-v2}
+sentence embeddings~\cite{sbert} is at least 0.82. % src: p2/data/neardup.py TFIDF_MIN, EMBED_MIN
+Connected groups of near-duplicates go to one subset as a whole, so no problem has a near-duplicate in another
+subset; the 300 problems that we had used for exploratory measurements before the split existed were placed in
+validation. % src: p2/data/make_split.py (forced_val, assign_clusters)
+As additional wordings of training questions we use 47,748 ``GSM\_Rephrased'' rows of MetaMathQA~\cite{metamath}
+whose seed problem is in the GRPO or the Medusa subset, keeping only the reworded question and the numeric answer
+of its seed; rows derived from validation or excluded problems, duplicates and rows within the thresholds of a
+validation or test question were dropped. % src: $A/data/rephrased_v1.summary.json (kept 47748; dropped: seed_val 12646, seed_excluded 1448, duplicate 17864, near val/test 182/112)
+An independent check then compared all 53,901 training questions with the 2,519 validation and test questions and
+found no pair that reaches a threshold. % src: $A/data/leakcheck_v1.json (training 5153+1000+47748, held_out 1200+1319, violations 0)
+Before the final runs, test questions were read only as text by the near-duplicate detector.
 
 % ---------------------------------------------------------------- 2.5 pages
 \section{Stage 1: GRPO}
@@ -49,16 +120,183 @@ GRPO + Medusa  & \todo{} & \todo{} & \todo{} & \todo{} \\
 % policy = temperature-tau distribution; group of G rollouts per prompt; reward; advantage (mean baseline, no std);
 % clipped surrogate + KL estimator to the original model; token-level normalisation; single update per rollout;
 % why each choice (with the references: DeepSeekMath, Dr. GRPO, DAPO).
-\todo{}
-\subsection{Implementation}
+% src for this subsection: p2/grpo/objective.py, p2/grpo/trainer.py, configs/grpo_think.yaml, configs/grpo_nothink.yaml
+We implemented GRPO~\cite{deepseekmath} from scratch in PyTorch, without TRL or PEFT code. The policy is the
+model's distribution at temperature $\tau=0.8$ over the full vocabulary, $\pi_\theta(\cdot\mid s)=
+\mathrm{softmax}(z_\theta(s)/\tau)$ for logits $z_\theta(s)$. Rollouts are sampled from exactly this distribution,
+without top-$k$ or nucleus truncation, so the loss uses the log-probabilities of the sampled distribution.
+
+An iteration draws $Q$ training problems ($Q=8$ in thinking mode, 16 without) and samples a group of $G=8$
+completions $o_1,\dots,o_G$ for each problem $q$. The reward $r_i$ of $o_i$ is 1 if it ends within the training cap
+with a correct answer in the ``\hash'' form, 0.8 if it ends within the cap and is correct under a fallback rule of
+the evaluation parser, and 0 otherwise; the level 0.8 rewards the requested format without letting it outweigh
+correctness. The training cap is 1,536 tokens with thinking (512 without), below the evaluation cap. A rollout that
+is cut off earns nothing, which teaches the model to finish: 16.4\% of the original model's validation responses
+never close the thinking block within 2,048 tokens.
+% src: $A/runs/val/base_main.json summary.unclosed_think_rate = 0.1642
+
+The advantage is $\hat A_i=r_i-\frac1G\sum_{j}r_j$, without the division by the group's standard deviation of the
+original formulation (as in Dr.~GRPO~\cite{drgrpo}): with reward levels 0.8 and 1.0, that division would weight a
+format difference inside an all-correct group like a difference in correctness. Groups with equal rewards have zero
+advantage and are dropped. With $\mathcal M$ the completions of the remaining (mixed) groups, $o_{i,t}$ the $t$-th
+token of $o_i$ and $n_\text{tok}$ the number of tokens generated in the iteration by all $QG$ completions, we minimise
+\begin{equation}
+\mathcal L(\theta)=\frac{1}{n_\text{tok}}\sum_{i\in\mathcal M}\sum_{t=1}^{|o_i|}
+\Big[-\min\!\big(w_{i,t}\hat A_i,\ \mathrm{clip}(w_{i,t},1-\varepsilon,1+\varepsilon)\,\hat A_i\big)
++\beta\,\big(u_{i,t}-\log u_{i,t}-1\big)\Big],\label{eq:loss}
+\end{equation}
+where $w_{i,t}=\pi_\theta(o_{i,t})/\pi_{\theta_\text{old}}(o_{i,t})$ and
+$u_{i,t}=\pi_\text{ref}(o_{i,t})/\pi_\theta(o_{i,t})$ are ratios of the probabilities of token $o_{i,t}$ given $q$
+and $o_{i,<t}$, $\varepsilon=0.2$ and $\beta=0.02$. $\pi_{\theta_\text{old}}$ is the policy that sampled the
+rollouts and $\pi_\text{ref}$ is the original model at the same $\tau$. The last term is the estimator of
+$\mathrm{KL}(\pi_\theta\,\|\,\pi_\text{ref})$ from DeepSeekMath~\cite{deepseekmath}; it is unbiased for tokens sampled
+from $\pi_\theta$ and never negative.
+
+Two more choices differ from the original formulation. First, Eq.~\eqref{eq:loss} is one mean over all generated
+tokens of the iteration, as in DAPO~\cite{dapo}, not a mean per completion, whose factor $1/|o_i|$ favours short
+correct and long wrong completions~\cite{drgrpo}.
+% cut for space: dropped groups still count in n_tok, so an iteration with few mixed groups contributes a proportionally smaller gradient.
+Second, we take one optimizer step per batch of rollouts, as DeepSeekMath does: then
+$\pi_{\theta_\text{old}}=\pi_\theta$, $w_{i,t}=1$, the clip is inactive, and the first term gives the policy
+gradient with the group mean as baseline. Several passes per batch (stored old
+log-probabilities, active clip) are implemented and tested but were not used.
+
+\subsection{Implementation}\label{sec:impl}
 % LoRA written from scratch (rank, targets, parameters); fast batched sampler (what makes it fast; exactness);
 % chunked LM-head loss + gradient checkpointing (memory); difficulty-aware problem sampler; checkpoint selection.
-\todo{}
+\paragraph{LoRA and optimizer.}
+Only low-rank adapters~\cite{lora} are trained: every attention and MLP projection (seven linear maps per layer)
+becomes $W+2BA$ with factors $B$, $A$ of rank 32 ($\alpha=64$), in total 196 modules with 20,185,088 trainable
+parameters (3.4\% of the backbone).
+% src: p2/grpo/lora.py TARGETS; $A/scratch/V1/s3_real.out ("LoRA modules: 196 ... trainable params 20,185,088");
+%      backbone 596,049,920 = safetensors header of the base checkpoint (751,632,384 with the tied LM head counted twice)
+$B$ starts at zero, so training starts at the original model, and switching the update off gives $\pi_\text{ref}$
+from the same network. We use AdamW with learning rate \todo{$3\times10^{-6}$}, 20 warm-up iterations,
+gradient-norm clipping at 1.0 and no weight decay, since the KL term already limits the drift.
+% src: configs/grpo_think.yaml; fill: config.yaml of the final run
+The learning rate is small because Adam moves an adapter entry by up to one learning rate per step, so the policy
+change per step grows with rank and module count (rank-64 test: KL estimate 0.003 after one step at $2\times10^{-5}$).
+% src: $A/scratch/C/smoke/v2_a.log (iteration 2 = first update, lr 2e-05, kl 0.0) and v2_b.log (iteration 3: kl 0.00275); float32, CPU
+
+\paragraph{Memory and speed.}
+One position has 151,936 logits and a thinking-mode iteration generates about 55,000 tokens, so the update uses
+% src: vocabulary size from the model config; $A/runs/grpo_think_a/train_log.jsonl (median tokens_generated 54,290)
+gradient checkpointing and computes the loss in chunks of 1,024 positions, each back-propagated to the hidden states
+before one backward pass through the transformer body.
+% src: p2/grpo/objective.py (accumulate_gradients, gather_hidden, pack_microbatches); configs: max_tokens_per_microbatch, logprob_chunk
+% cut for space: the body runs on micro-batches of at most 12,000 padded tokens; all micro-batches feed one optimizer step.
+Rollouts and evaluations use our own batched generation loop, which drops finished rows at once and updates the
+key/value cache in place: on the same thinking-mode prompts it produced 715 tokens/s against 200 for the library's
+\texttt{generate} (bfloat16, 24 rows per batch), and in float32 its greedy output was token-identical to
+\texttt{generate} on 32 prompts.
+% src: p2/common/fastgen.py docstring; $A/scratch/B/chain4.log (48 prompts, tau 0.8, cap 1,536: model.generate tok_s 200 at
+%      batch 24; fastgen tok_per_s 714.99 at batch 24 and 1289.79 at batch 48); $A/scratch/B/chain5.log ("lean, one cohort:
+%      32/32 rows identical, 15189 tokens")
+% cut for space: 1,290 tokens/s with 48 rows per batch; the single-token step runs directly on the weight tensors.
+
+\paragraph{Precision.}
+The released checkpoint is stored in bfloat16, so loading it in float32 is exact and every base weight lies on the
+bfloat16 grid. % src: safetensors header of the base checkpoint: all 311 tensors BF16
+Merging a small update into such weights would round much of it away, so the sampler applies the update unmerged,
+like the bfloat16 training pass, and the model that we evaluate and submit is the float32 merge. Even unmerged, a
+bfloat16 forward pass realises only part of a small update: after 50 iterations of a non-thinking run, strict
+accuracy on 300 validation problems was 56.0\% (from 47.3\%) in the trainer's bfloat16 validation but 65.3\% (from
+45.3\%) for the float32 export. Checkpoints are therefore selected by float32 evaluations of exported models.
+% src: $A/runs/shake_nothink_a/val_log.jsonl (iteration 0: accuracy_strict 0.4733; iteration 50: 0.56);
+%      $A/runs/val300/shake_nothink_a_it50_fallback.json (accuracy_strict 0.6533);
+%      $A/runs/val/base_fallback.json, first 300 result rows = the same problems: 136/300 correct in the "####" form (0.4533);
+%      lenient accuracy on the same problems: 0.6867 (bfloat16, iteration 50), 0.6967 (float32 export), 0.65 (float32 original)
+
+\paragraph{Problem sampler.}
+Only mixed groups contribute to the update, so problems are drawn (without replacement) with weight
+$1-\hat p^{\,G}-(1-\hat p)^{G}+0.05$, the probability that a group is mixed plus a floor, where $\hat p$ is the
+problem's solve rate in its earlier rollouts; with probability 0.5 a problem is asked in a rephrased wording.
+% cut for space: p-hat uses a Beta(0.25, 0.25) prior and counts that decay by 0.9 per visit.
+% src: p2/grpo/sampler.py; configs: sampler_prior, sampler_decay, sampler_floor, p_rephrased
+
+\paragraph{Checkpoints and verification.}
+The trainer saves a checkpoint every 10 iterations and validates on 300 validation problems every 50.
+% src: configs/grpo_think.yaml (save_every, eval_every, eval_n); kept on disk: every 100th checkpoint, the last two, best.pt
+\todo{How the submitted checkpoint was chosen: float32 exports on the 1,200 validation problems.}
+% fill: run_eval result files of the exported checkpoints
+Both stages are covered by 320 CPU unit tests on a tiny random model with the Qwen3 architecture
+% src: python -m pytest --collect-only -q tests ("320 tests collected")
+and by separate checks on the real model: the gradient of the update equals an independent autograd reference
+(cosine 1.000), sampling follows the policy of the loss (stored GPU rollouts fit $\tau=0.8$, not 0.6 or 1.0), and
+the exported model reproduces the logits of the unmerged model to $6\times10^{-5}$.
+% src: $A/scratch/V1/s1_grad_tiny.out, s3_real.out (sections 2, 4, 5), s2_policy_tiny.out, s9_export_real.out (max |dlogits| 6.104e-05)
+
 \subsection{Results}
 % table: accuracy before/after (validation and test), strict vs lenient, finished rate, mean tokens;
 % figure: training reward / validation accuracy curves; cap-sensitivity table; ablations actually run;
 % what changed in the model's behaviour (termination, length), failure analysis.
-\todo{}
+% fill (Table 2): validation = $A/runs/val/<system>_<main|fallback>.json, test = baseline.json / stage1.json
+%       columns: summary.accuracy, .accuracy_strict, .finished_rate, .mean_tokens; difference and 95% interval:
+%       python -m p2.eval.compare <original file> <GRPO file>
+\begin{table}[t]
+\centering\small
+\begin{tabular}{llcccccc}
+\toprule
+ & & \multicolumn{4}{c}{Validation (1,200 problems)} & \multicolumn{2}{c}{Test (1,319)} \\
+\cmidrule(lr){3-6}\cmidrule(lr){7-8}
+Mode & Model & Acc. & Strict & Finished & $\bar T$ & Acc. & Strict \\
+\midrule
+Thinking     & Original & 73.3 & 47.2 & 82.3 & 972 & \todo{} & \todo{} \\ % src: $A/runs/val/base_main.json summary
+             & GRPO     & \todo{} & \todo{} & \todo{} & \todo{} & \todo{} & \todo{} \\
+Non-thinking & Original & 63.5 & 43.9 & 99.4 & 193 & \todo{} & \todo{} \\ % src: $A/runs/val/base_fallback.json summary
+             & GRPO     & \todo{} & \todo{} & \todo{} & \todo{} & \todo{} & \todo{} \\
+\bottomrule
+\end{tabular}
+\caption{Stage 1 before and after GRPO under the fixed protocol (accuracy, strict accuracy and finished responses
+in \%; $\bar T$: mean generated tokens). \todo{difference GRPO $-$ original with 95\% paired-bootstrap interval}}
+\label{tab:stage1}
+\end{table}
+
+% fill (Figure 1): python report/make_figures.py training --run $A/runs/<final run> --fp32 <iteration>=<result file> ...
+%       --out report/figures/training.pdf ; then replace \figtodo by \includegraphics{figures/training.pdf}
+\begin{figure}[t]
+\centering
+\figtodo{6.5in}{2.0in}{Figure: training curves of the final run (\texttt{make\_figures.py training}): mean reward and
+finished rate of the sampled rollouts; greedy validation accuracy at the checkpoints.}
+% \includegraphics{figures/training.pdf}
+\caption{\todo{Training of the submitted run. Left: mean reward and share of rollouts that finish within the
+training cap. Right: greedy validation during training (bfloat16, 300 problems) and float32 exports.}}
+\label{fig:training}
+\end{figure}
+
+% fill (Figure 2): python report/make_figures.py caps --results "Original=$A/runs/val/base_main.json"
+%       "GRPO=$A/runs/val/<GRPO>_main.json" --out report/figures/caps.pdf   (reads summary.by_cap)
+% fill (Table 3): result files of the float32 exports of each run, e.g. $A/runs/val300/grpo_think_<a|b|c>_it100_main.json
+\begin{figure}[t]
+\begin{minipage}[c]{0.49\textwidth}
+\centering
+\figtodo{3.15in}{1.9in}{Figure: accuracy against the token cap, original and GRPO model (\texttt{make\_figures.py caps}).}
+% \includegraphics{figures/caps.pdf}
+\captionof{figure}{\todo{Validation accuracy when every greedy response is cut after $N$ generated tokens.}}
+\label{fig:caps}
+\end{minipage}\hfill
+\begin{minipage}[c]{0.49\textwidth}
+\centering\small
+\begin{tabular}{lccc}
+\toprule
+Run & Acc. & Strict & Finished \\
+\midrule
+\todo{learning rate $10^{-6}$} & \todo{} & \todo{} & \todo{} \\
+\todo{learning rate $3\cdot10^{-6}$} & \todo{} & \todo{} & \todo{} \\
+\todo{learning rate $10^{-5}$} & \todo{} & \todo{} & \todo{} \\
+\todo{other runs} & \todo{} & \todo{} & \todo{} \\
+\bottomrule
+\end{tabular}
+\captionof{table}{\todo{Comparison runs that were actually made (same seed and problems; float32 export after
+\todo{} iterations, \todo{} validation problems).}}
+\label{tab:ablation}
+\end{minipage}
+\end{figure}
+
+\todo{Results text, about 0.45 page: (1) accuracy before and after with the paired interval, strict against lenient;
+(2) what changed in behaviour: finished rate, response length, answer format; (3) cap sensitivity
+(Figure~\ref{fig:caps}); (4) comparison runs (Table~\ref{tab:ablation}); (5) failure analysis of the remaining
+errors.}
 
 % ---------------------------------------------------------------- 2.7 pages
 \section{Stage 2: Medusa heads and speculative decoding}
@@ -66,36 +304,233 @@ GRPO + Medusa  & \todo{} & \todo{} & \todo{} & \todo{} \\
 % architectures (Medusa residual block vs sequentially dependent heads), shared frozen unembedding,
 % trainable parameters; training sequences (backbone's own greedy outputs on problems never used for validation),
 % targets, loss, head accuracy (top-1 / top-k).
-\todo{}
-\subsection{Candidate construction, verification and acceptance}
+% src for this subsection: p2/medusa/heads.py, p2/medusa/data.py, p2/medusa/train.py, configs/medusa_*.yaml
+The backbone is the float32 merged Stage~1 model and stays frozen, so autoregressive (AR) and speculative decoding
+use the same weights. Let $h_t$ be the final hidden state at position $t$ (after the last normalisation) and $W_U$
+the LM head, so that the base head $W_Uh_t$ predicts $y_{t+1}$. Additional head $k\in\{1,2,3\}$ predicts
+$y_{t+1+k}$ from the same $h_t$. We implemented two architectures. Both reuse the frozen $W_U$ as output projection
+(a vocabulary projection per head, as in Medusa~\cite{medusa}, would add 156~M weights per head) and start with a
+zero output layer, so that an untrained head returns the logits of the base head.
+% src: 151,936 x 1,024 = 155.6 M (p2/medusa/heads.py docstring)
+\begin{itemize}
+\item \emph{medusa}: $\text{logits}_k=W_U\big(h_t+W^{(2)}_k\,\mathrm{SiLU}(W^{(1)}_kh_t)\big)$, a residual block in
+the style of Medusa-1 with hidden width 4,096 (8.39~M parameters per head). % src: configs/medusa_medusa.yaml; (1024*4096+4096)+(4096*1024+1024) = 8,393,728
+\item \emph{hydra}: $\text{logits}_k=W_U\big(h_t+\mathrm{MLP}_k([h_t;e(y_{t+1});\dots;e(y_{t+k})])\big)$,
+sequentially dependent heads~\cite{hydra}: head $k$ also reads the input embeddings $e(\cdot)$ of the base token and
+of the candidates above it on the proposed path. $\mathrm{MLP}_k$ has two hidden layers of width 2,048 (10.5, 12.6
+and 14.7~M parameters for $k=1,2,3$); its inputs are rescaled to unit root-mean-square, because hidden states and
+embeddings differ in scale by two orders of magnitude.
+% src: configs/medusa_hydra.yaml; $A/scratch/V2/s13_ABF.out ("parameters per head [10490880, 12588032, 14685184]"); scales: p2/medusa/heads.py _unit_rms
+\end{itemize}
+Training data are the backbone's own greedy outputs (float32, the prompt and cap of the evaluation) on the 1,000
+problems of the Medusa subset \todo{and their rephrased wordings?}; no validation or test problem is used, and the
+training command refuses data that contain one. % fill: train_metrics.json (caches: subsets, n_seqs, N_total; train_rows)
+For every generated token $c_j$ we cache, in float16, the hidden state from which the base head predicted it; head
+$k$ is trained to predict $c_{j+k}$ from that state, a hydra head with the true tokens $c_j,\dots,c_{j+k-1}$ as
+inputs (teacher forcing). The loss is
+$\sum_k0.8^k\,\mathrm{CE}_k$ as in Medusa-1, minimised with AdamW (\todo{peak learning rate $10^{-3}$, 200 warm-up
+steps, cosine decay, 4 epochs, 2,048 states per step}). % src: configs/medusa_*.yaml (starting values); fill: config in train_metrics.json of the final heads
+Two per cent of the problems are held out to monitor the accuracy of each head (Table~\ref{tab:heads}).
+
+\subsection{Candidate construction, verification and acceptance}\label{sec:decode}
 % tree construction and the adaptive proposal rule; single-pass tree verification (mask, positions, cache commit);
 % acceptance = exact match with the backbone's greedy token => lossless; definition of a round, K_r, gamma_r, calls.
-\todo{}
+% src for this subsection: p2/medusa/policy.py, p2/medusa/decode.py, p2/medusa/metrics.py, p2/medusa/simulate.py
+Decoding is greedy, in float32 and one problem at a time. Before a round, the base head has fixed the next token $b$
+from the hidden state $h$. A round is one forward pass of the backbone and has three steps.
+
+\emph{Proposal.} The heads read $h$ and propose a tree below $b$: a node at depth $j$ is a candidate for the token
+$j$ positions after $b$ and comes from head $j$. Every node at depth $j-1$ receives the $c_j$ most probable tokens of
+head $j$ as children (a chain if $c_j=1$), and a node budget keeps the most probable paths. The path probability of
+a node is the product of the head probabilities along its path, and the sum $a_j$ of the path probabilities of all
+candidates at depth $j$ estimates the probability that the round accepts depth $j$. Depth $j$ and everything below it is proposed only if
+$a_j\ge\lambda_j$: an adaptive proposal length as in SpecDec++~\cite{specdecpp}, but with a threshold on the heads'
+own probabilities instead of a trained predictor. The rule decides once per round and depth because the acceptance
+rate counts that way: proposing depth $j$ adds 1 to the denominator of $\rho$ and, in expectation, the probability
+that depth $j$ is accepted to its numerator.
+
+\emph{Verification.} The backbone processes $b$ and all nodes of the tree in one forward pass on top of the cached
+prefix. A four-dimensional additive attention mask lets a node attend to the prefix, to its ancestors and to itself,
+and position ids follow the depth, so the hidden state of a node is what the backbone computes for the prefix
+followed by the path to that node. The LM head then gives the backbone's own greedy token after every node.
+
+\emph{Acceptance.} Starting at $b$, the child that equals the backbone's greedy token after the current node is
+accepted and the walk continues from that child; it stops at a node without such a child. Every accepted token is
+therefore the token that AR greedy decoding produces at that position, and the output equals the AR greedy output of
+the same weights unless two logits are tied within float32 rounding. The greedy token after the last accepted node
+is the base token of the next round. The key/value cache keeps the prefix and the accepted path and drops all other
+nodes. In a separate check with pilot heads, about 300 short decoding runs with different policies, caps and stop
+tokens were token-identical to greedy decoding.
+% src: $A/scratch/V2: s10a_lossless.out (56 runs), s10b_caps_part.out (108), s10b_stops.out (80 + 3), s12_part1.out (16),
+%      s14_cache.out (18), s19.out (6), s24_wide_tree_lossless.out (4), s17_real_cli.out (3): 294 runs, 0 with a differing token
+%      (original model with small pilot heads; the 6 runs of s19 used the float32 export of a 50-iteration GRPO checkpoint)
+
+\paragraph{Metrics.}
+We use the definitions of the assignment; from here on $r$ indexes verification rounds. In round $r$, $\gamma_r$ is
+the largest proposed depth (0 if nothing is proposed) and $K_r\le\gamma_r$ is the number of proposed tokens that
+were accepted on the committed branch; base tokens count in neither. With $R$ rounds over all problems,
+\begin{equation*}
+\rho=\frac{\sum_{r=1}^{R}K_r}{\sum_{r=1}^{R}\gamma_r},\qquad
+\rho_j=\frac{|\{r:\gamma_r\ge j,\ K_r\ge j\}|}{|\{r:\gamma_r\ge j\}|},\qquad
+S_\text{calls}=\frac{N_\text{AR}/T_\text{AR}}{N_\text{Medusa}/T_\text{Medusa}} .
+\end{equation*}
+$T$ is the number of generated tokens ($\bar T$ its mean per problem) and $N$ the number of forward passes of the
+backbone. Speculative decoding needs the prompt pass and one pass per round, also for rounds without a proposal;
+AR decoding needs the prompt pass for the first token and one pass for every further token, so
+$N_\text{AR}=T_\text{AR}$. A tree is verified in one pass and counts as one call. Because the assignment asks to
+count branches, we also report $S_\text{calls}$ with every root-to-leaf branch counted as a call, and $\rho$ with
+$\gamma_r$ fixed at the maximum depth of the policy.
+
+\paragraph{Policy selection.}
+Acceptance is an exact match with greedy tokens, so the greedy tokens and hidden states of a problem determine every
+round. An offline simulator replays the decoder from the cached validation sequences and evaluates a grid of
+policies (chain or tree, thresholds $\lambda_j$) without running the backbone; the policy is chosen on validation
+only. \todo{Chosen policy (chain or tree, $c_j$, $\lambda_j$, calibration of $a_j$ used or not) and the reason;
+share of rounds in which the simulator and the real decoder agree.} % fill: sweep.json of p2.medusa.simulate; its --compare-with output
+
 \subsection{Results}
 % rho, rho_j, candidate counts, T, N and S_calls for AR and Medusa; agreement with AR outputs; frontier of
 % rho vs S_calls over policies (validation); per-head participation; where proposals fail; optional timing.
-\todo{}
+% fill (Table 4): stage2.json summary: accuracy, mean_tokens, N_Medusa, T_Medusa, N_AR, T_AR, S_calls,
+%       S_calls_per_branch, rho, rho_j, rho_fixed_depth, mean_nodes_per_round, mean_nodes_per_depth,
+%       fraction_using_depth, rounds_by_gamma, ar_differing_problems; AR row: stage1.json summary
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lccccccccc}
+\toprule
+System & Acc. & $\bar T$ & $N$ & $S_\text{calls}$ & $\rho$ & $\rho_1$ & $\rho_2$ & $\rho_3$ & Candidates \\
+\midrule
+GRPO (AR)     & \todo{} & \todo{} & \todo{} & 1.00 & -- & -- & -- & -- & -- \\
+GRPO + Medusa & \todo{} & \todo{} & \todo{} & \todo{} & \todo{} & \todo{} & \todo{} & \todo{} & \todo{} \\
+\bottomrule
+\end{tabular}
+\caption{Stage 2 on the complete test set with the policy \todo{}. Candidates: mean number of proposed tokens per
+round. \todo{Share of rounds with $\gamma_r\ge1,2,3$; $\rho$ with fixed $\gamma_r$; $S_\text{calls}$ per branch;
+number of problems whose tokens differ from the AR run.}}
+\label{tab:stage2}
+\end{table}
+
+% fill (Figure 3): python report/make_figures.py frontier --sweep "<title>=<sweep.json>" --out report/figures/frontier.pdf
+% fill (Table 5): <heads directory>/train_metrics.json: heldout[k].top1 / top4 / top16, parameters_per_head
+\begin{figure}[t]
+\begin{minipage}[c]{0.49\textwidth}
+\centering
+\figtodo{3.15in}{1.9in}{Figure: $\rho$ against $S_\text{calls}$ for the policies of the simulator sweep on validation
+(\texttt{make\_figures.py frontier}).}
+% \includegraphics{figures/frontier.pdf}
+\captionof{figure}{\todo{Simulated policies on the validation sequences. Filled: no other policy is at least as good
+in both numbers. Labels: candidates per depth and threshold.}}
+\label{fig:frontier}
+\end{minipage}\hfill
+\begin{minipage}[c]{0.49\textwidth}
+\centering\small
+\begin{tabular}{llccc}
+\toprule
+Heads & $k$ & Top-1 & Top-4 & Top-16 \\
+\midrule
+medusa & 1 & \todo{} & \todo{} & \todo{} \\
+       & 2 & \todo{} & \todo{} & \todo{} \\
+       & 3 & \todo{} & \todo{} & \todo{} \\
+hydra  & 1 & \todo{} & \todo{} & \todo{} \\
+       & 2 & \todo{} & \todo{} & \todo{} \\
+       & 3 & \todo{} & \todo{} & \todo{} \\
+\bottomrule
+\end{tabular}
+\captionof{table}{\todo{Accuracy (\%) of head $k$ on held-out sequences of the Medusa subset: the true token is among
+its 1, 4 or 16 most probable tokens (hydra: given the true previous tokens).}}
+\label{tab:heads}
+\end{minipage}
+\end{figure}
+
+\todo{Results text, about 0.55 page: (1) acceptance $\rho$, $\rho_j$ and call counts on the test set, agreement with
+the AR output and the accuracy difference; (2) the trade-off between $\rho$ and $S_\text{calls}$ over policies
+(Figure~\ref{fig:frontier}) and why the chosen policy was chosen; (3) participation of each head; (4) the two head
+architectures (Table~\ref{tab:heads}); (5) where proposals fail; (6) optional timing with its scope.}
 
 % ---------------------------------------------------------------- 0.6 page
 \section{Reproducibility}
 % dependencies, commands, configs; GPU model, peak training memory, training time, trainable parameters; logs.
-\todo{}
+\paragraph{Environment.}
+One NVIDIA RTX~3070 (8~GB), Intel i7-10700; Python~3.10, PyTorch~2.5.1 (CUDA~12.1), transformers~5.14.1; all package
+versions are pinned in \texttt{requirements.txt}, and the revisions of the base model, GSM8K, MetaMathQA and MiniLM
+in the code. % src: requirements.txt; meta blocks of the result files (torch, transformers, gpu); lscpu; p2/common/constants.py, p2/data/metamath.py SOURCE, p2/data/neardup.py EMBED_REVISION
+Every random choice of the trainer is a function of the seed and the iteration number, so a resumed run continues
+like an uninterrupted one. % src: p2/grpo/trainer.py (iteration: seed = cfg seed * 1_000_003 + it)
+
+% Every flag below exists in the argparse definition of its module (checked 2026-12-07).
+% fill: the exact final arguments: checkpoint iteration <N>, head config (medusa_hydra.yaml or medusa_medusa.yaml),
+%       policy file <policy>.
+\par\addvspace{.8ex}\noindent
+\begin{minipage}{\textwidth}% one block: the lead-in line and the listing stay on one page
+\textbf{Commands}\hspace{.8em}(from the repository root, after \texttt{pip install -r requirements.txt}):\par
+\scriptsize
+\begin{verbatim}
+A=$P2_ARTIFACTS; V=$A/runs/val; M=$A/exports/grpo; H=$A/medusa    # outputs; exported Stage 1 model; Stage 2
+python -m p2.data.make_split && python -m p2.data.metamath && python -m p2.data.leakcheck
+python -m p2.grpo.trainer --config configs/grpo_think.yaml        # --resume continues an interrupted run
+python -m p2.grpo.export --checkpoint $A/runs/grpo_think/checkpoints/iter_<N>.pt --out $M   # <N>: 6 digits
+python -m p2.eval.run_eval --model base --subset val --protocol main --out $V/base_main.json
+python -m p2.eval.run_eval --model $M --subset val --protocol main --out $V/grpo_main.json
+python -m p2.eval.compare $V/base_main.json $V/grpo_main.json     # paired difference with 95% interval
+python -m p2.medusa.data --model $M --subset medusa --out $H/cache_train
+python -m p2.medusa.data --model $M --subset val --from-results $V/grpo_main.json --out $H/cache_val
+python -m p2.medusa.train --cache $H/cache_train --model $M --config configs/medusa_hydra.yaml --out $H/heads
+python -m p2.medusa.simulate --cache $H/cache_val --heads $H/heads --model $M \
+       --grid configs/policy_grid.yaml --out $H/sweep.json
+python -m p2.eval.run_eval --model base --subset test --final --protocol main --out baseline.json
+python -m p2.eval.run_eval --model $M --subset test --final --protocol main --out stage1.json
+python -m p2.medusa.decode --model $M --heads $H/heads --policy configs/<policy>.yaml --subset test --final \
+       --ar-results stage1.json --out stage2.json
+\end{verbatim}
+\end{minipage}\par\smallskip\noindent
+The non-thinking line uses \texttt{configs/grpo\_nothink.yaml} and \texttt{--protocol fallback}. The unit tests run
+with \texttt{python -m pytest -q}, the figures are made by \texttt{report/make\_figures.py}.
+
+\paragraph{Cost and logs.}
+Trainable parameters: 20,185,088 (LoRA) in Stage~1 and \todo{} (heads) in Stage~2. Stage~1 training took
+\todo{} hours for \todo{} iterations with a peak GPU memory of \todo{}~GiB during rollouts and \todo{}~GiB during
+updates; head training took \todo{} with \todo{}~GiB.
+% fill: train_log.jsonl of the final run (sec_rollout, sec_update, gpu_peak_rollout_gib, gpu_peak_update_gib),
+%       val_log.jsonl (seconds, gpu_peak_gib); heads: train_metrics.json (parameters_per_head, seconds)
+% so far ($A/runs/grpo_think_a/train_log.jsonl, 100 iterations, thinking mode): median 53 s rollout + 15 s update,
+%       peak 7.1 GiB (rollout) and 3.9 GiB (update)
+Every run writes local logs: \texttt{train\_log.jsonl} (per iteration: reward, finished rate, KL estimate, gradient
+norm, learning rate, time, memory), \texttt{val\_log.jsonl}, all sampled completions under \texttt{rollouts/}, the
+head-training loss and every decoding round. The result files contain problem ids, extracted answers, token counts
+and full responses.
 
 % ---------------------------------------------------------------- 0.3 page
 \section{Sources and reused components}
 % what is original, what is reused (libraries), papers the ideas come from, use of an AI coding assistant.
-\todo{}
+\emph{Written for this project:} the GRPO objective and trainer, LoRA, the problem sampler, the generation loop,
+the evaluation and answer parser, the data split with its near-duplicate rule and leak check, the Medusa heads and
+their training, the tree-attention decoder, the metrics and the simulator.
+\emph{Reused libraries:} PyTorch (tensors, autograd, AdamW), Hugging Face transformers (Qwen3 model, tokenizer, chat
+template, key/value cache classes), datasets and huggingface\_hub (data access), scikit-learn (TF-IDF),
+safetensors, NumPy, PyYAML, matplotlib, and the \texttt{all-MiniLM-L6-v2} encoder for the near-duplicate rule.
+No GRPO, PPO, LoRA or Medusa library or example code is used; TRL and PEFT are not installed.
+\emph{Ideas from the cited papers:} the GRPO objective and its KL estimator~\cite{deepseekmath}, the advantage without
+standard deviation and the length-bias argument~\cite{drgrpo}, token-level normalisation~\cite{dapo},
+LoRA~\cite{lora}, the Medusa-1 head, its loss and tree attention~\cite{medusa}, sequentially dependent
+heads~\cite{hydra} and adaptive proposal lengths~\cite{specdecpp}.
+\emph{Data:} GSM8K~\cite{gsm8k} and the rephrased GSM8K questions of MetaMathQA~\cite{metamath}.
+\emph{AI assistance:} the code was written with an AI coding assistant (Claude Code) under the author's direction
+and verified with the unit tests and the checks of Sections~\ref{sec:impl} and~\ref{sec:decode}.
 
 % ---------------------------------------------------------------- 0.4 page
-\begin{thebibliography}{9}\small
+% Entries checked on 2026-12-07 against arxiv.org (title, authors, id) and openreview.net / proceedings (venue).
+\begin{thebibliography}{99}\footnotesize
+\setlength{\itemsep}{0pt}\setlength{\parsep}{0pt}
 \bibitem{deepseekmath} Z. Shao et al. DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models. arXiv:2402.03300, 2024.
-\bibitem{drgrpo} Z. Liu et al. Understanding R1-Zero-Like Training: A Critical Perspective. arXiv:2503.20783, 2025.
-\bibitem{dapo} Q. Yu et al. DAPO: An Open-Source LLM Reinforcement Learning System at Scale. arXiv:2503.14476, 2025.
-\bibitem{lora} E. Hu et al. LoRA: Low-Rank Adaptation of Large Language Models. ICLR 2022.
+\bibitem{drgrpo} Z. Liu et al. Understanding R1-Zero-Like Training: A Critical Perspective. COLM 2025 (arXiv:2503.20783).
+\bibitem{dapo} Q. Yu et al. DAPO: An Open-Source LLM Reinforcement Learning System at Scale. NeurIPS 2025 (arXiv:2503.14476).
+\bibitem{lora} E. J. Hu et al. LoRA: Low-Rank Adaptation of Large Language Models. ICLR 2022.
 \bibitem{medusa} T. Cai et al. Medusa: Simple LLM Inference Acceleration Framework with Multiple Decoding Heads. ICML 2024.
 \bibitem{hydra} Z. Ankner et al. Hydra: Sequentially-Dependent Draft Heads for Medusa Decoding. COLM 2024.
-\bibitem{specdecpp} K. Huang et al. SpecDec++: Boosting Speculative Decoding via Adaptive Candidate Lengths. arXiv:2405.19715, 2024.
+\bibitem{specdecpp} K. Huang, X. Guo, M. Wang. SpecDec++: Boosting Speculative Decoding via Adaptive Candidate Lengths. COLM 2025 (arXiv:2405.19715).
 \bibitem{gsm8k} K. Cobbe et al. Training Verifiers to Solve Math Word Problems. arXiv:2110.14168, 2021.
 \bibitem{metamath} L. Yu et al. MetaMath: Bootstrap Your Own Mathematical Questions for Large Language Models. ICLR 2024.
+\bibitem{qwen3} A. Yang et al. Qwen3 Technical Report. arXiv:2505.09388, 2025.
+\bibitem{sbert} N. Reimers, I. Gurevych. Sentence-BERT: Sentence Embeddings using Siamese BERT-Networks. EMNLP 2019.
 \end{thebibliography}
 \end{document}
