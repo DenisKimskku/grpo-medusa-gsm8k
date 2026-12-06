@@ -17,6 +17,7 @@ uninterrupted one. The run directory is $P2_ARTIFACTS/runs/<name>/.
 import argparse
 import gzip
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -131,10 +132,11 @@ class Trainer:
 
     def generate(self, prompts: list, max_new: int, greedy: bool, seed: int) -> tuple:
         """Complete each prompt (list of token ids) -> (generated ids including the stop token, finished flags).
-        Sampling uses the plain temperature-tau distribution (no top-k / top-p): the policy that the loss optimises."""
+        Sampling uses the plain temperature-tau distribution (no top-k / top-p): the policy that the loss optimises.
+        The generation statistics of the call are kept in self.gen_stats (e.g. out-of-memory retries)."""
         cfg = self.cfg
         with torch.no_grad():
-            tokens, finished, _ = self.generate_fn(
+            tokens, finished, self.gen_stats = self.generate_fn(
                 self.model, prompts, max_new, greedy=greedy, temperature=cfg["temperature"],
                 batch_size=cfg["gen_batch_size"], seed=seed, stop_ids=self.ids.stop_ids, pad_id=self.ids.pad_id)
         return tokens, finished
@@ -168,9 +170,11 @@ class Trainer:
         for _ in range(cfg["updates_per_rollout"]):
             pg, kl, ratio, clipped = torch.cat(
                 [accumulate_gradients(model, mb, tau, cfg["clip_eps"], beta, chunk) for mb in batches], dim=1)
-            # Returns the norm before clipping; raises on a NaN / inf gradient instead of corrupting the weights.
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(self.params, cfg["grad_clip"], error_if_nonfinite=True))
-            self.optimizer.step()
+            # Returns the norm before clipping. A NaN / inf gradient (it would corrupt the weights) skips this step:
+            # the run goes on and the log row shows the non-finite grad_norm.
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(self.params, cfg["grad_clip"]))
+            if math.isfinite(grad_norm):
+                self.optimizer.step()
             self.optimizer.zero_grad(set_to_none=True)
             deviation = (ratio - 1).abs()
             passes.append(dict(
@@ -193,6 +197,7 @@ class Trainer:
         tokens, finished = self.generate([prompt for prompt in prompts for _ in range(G)], cfg["max_new_tokens"],
                                          greedy=False, seed=seed)
         sec_rollout, peak_rollout = time.time() - t0, self.peak_gib()
+        oom_retries = (self.gen_stats or {}).get("oom_retries", 0)     # a cohort that did not fit was split and redone
 
         # Rollout k belongs to group k // G. Token ids are reused as they are: nothing is decoded and re-tokenized.
         scored = [self.reward_fn(tokens[k], finished[k], picks[k // G]["gold"]) for k in range(len(tokens))]
@@ -221,7 +226,7 @@ class Trainer:
             frac_strict_format=sum(bool(strict) for _, strict in scored) / len(scored),
             frac_finished=sum(bool(f) for f in finished) / len(finished), mean_len=n_generated / len(tokens),
             **stats, lr=lr, tokens_generated=n_generated, tokens_trained=sum(len(gen) for _, gen, _ in kept),
-            sec_rollout=round(sec_rollout, 2), sec_update=round(sec_update, 2),
+            sec_rollout=round(sec_rollout, 2), sec_update=round(sec_update, 2), oom_retries=oom_retries,
             gpu_peak_rollout_gib=peak_rollout, gpu_peak_update_gib=self.peak_gib())
 
     def validate(self) -> dict:

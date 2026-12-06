@@ -163,7 +163,7 @@ def test_run_directory_contents(base, tok, target, tmp_path):
     assert [row["iteration"] for row in rows] == [1, 2, 3, 4, 5]
     assert set(rows[0]) == {"iteration", "n_groups", "n_mixed_groups", "mean_reward", "frac_correct",
                             "frac_strict_format", "frac_finished", "mean_len", *STAT_KEYS, "lr", "tokens_generated",
-                            "tokens_trained", "sec_rollout", "sec_update", "gpu_peak_rollout_gib",
+                            "tokens_trained", "sec_rollout", "sec_update", "oom_retries", "gpu_peak_rollout_gib",
                             "gpu_peak_update_gib"}
     assert [row["lr"] for row in rows] == pytest.approx([1e-3, 2e-3, 3e-3, 4e-3, 4e-3])     # linear warm-up, constant
     for row in rows:

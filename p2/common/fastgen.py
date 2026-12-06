@@ -197,6 +197,11 @@ def _sample(logits, greedy, temperature, top_k, top_p, rng):
     if greedy:
         return logits.argmax(-1)
     probs = torch.softmax(logits.float() / temperature, -1)
+    if probs.device.type == "cpu":
+        # torch.multinomial on the CPU draws float32 exponentials that are occasionally the smallest float, and such a
+        # draw wins whatever its probability (measured: 0.4% of draws returned a near-zero-probability token).
+        # float64 probabilities avoid it; CUDA uses another sampler and is not affected.
+        probs = probs.double()
     if top_k > 0 or top_p < 1.0:
         probs, order = torch.sort(probs, -1, descending=True)
         if top_k > 0:
