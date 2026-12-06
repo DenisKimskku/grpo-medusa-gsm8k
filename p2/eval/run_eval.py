@@ -1,0 +1,139 @@
+"""Evaluation command: one model, one problem set, one decoding protocol -> one result file.
+
+    python -m p2.eval.run_eval --model base --subset val --protocol main --out $P2_ARTIFACTS/runs/val/base_main.json
+    python -m p2.eval.run_eval --model <checkpoint dir> --subset val --protocol fallback --out ...
+
+--protocol takes thinking / max_new_tokens / dtype from configs/eval_protocol.yaml (greedy decoding, one response per
+problem). --thinking, --max-new, --dtype and --temperature exist for experiments; a run that uses them is marked in
+its meta block ("overrides") and is not a protocol run. The official test split additionally needs --final.
+
+Reproducibility: with the same batch size a greedy run gives the same tokens again. Another batch size changes
+float32 logits by ~1e-4 (rounding) and can flip a token where the two best logits are that close, so the batch size
+is part of the protocol (configs/eval_protocol.yaml) and is recorded in the meta block.
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+# Must be set before the first CUDA allocation: lets the allocator merge freed blocks, which the slab cache of
+# fastgen needs (without it the same run reserved 7.4 GiB instead of 5.7 GiB and was 20% slower).
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+import torch
+import transformers
+import yaml
+
+from p2.common import fastgen
+from p2.common.answer import extract_answer, is_correct
+from p2.common.constants import BASE_MODEL, BASE_REVISION, PROMPT_SUFFIX, REPO_ROOT
+from p2.common.data import get_problems, load_gsm8k
+from p2.common.modelio import load_model, load_tokenizer, weights_fingerprint
+from p2.common.prompt import decode_completion, encode_prompt, special_ids
+from p2.common.results import score_completion, write_results
+
+
+def accuracy_by_cap(tok, problems, token_lists, caps):
+    """{N: accuracy if every response were cut after N generated tokens}. The first N tokens of a greedy run do not
+    depend on what follows, so cutting the ids and parsing again gives exactly the result of a max_new_tokens=N run."""
+    return {str(cap): sum(is_correct(extract_answer(decode_completion(tok, ids[:cap])).value, p["gold"])
+                          for p, ids in zip(problems, token_lists)) / len(problems) for cap in caps}
+
+
+def evaluate(model, tok, problems, thinking, max_new, batch_size, temperature=None, seed=0, caps=()):
+    """Generate one response per problem (greedy unless a temperature is given) and score it.
+    Returns (result rows, extra summary fields, generation statistics)."""
+    sp = special_ids(tok)
+    prompts = [encode_prompt(tok, p["question"], thinking) for p in problems]
+    greedy = temperature is None
+    tokens, finished, stats = fastgen.generate(model, prompts, max_new, greedy=greedy,
+                                               temperature=1.0 if greedy else temperature, batch_size=batch_size,
+                                               seed=seed, stop_ids=sp.stop_ids, pad_id=sp.pad_id)
+    rows = []
+    for problem, ids, fin in zip(problems, tokens, finished):
+        row = score_completion(problem, ids, fin, decode_completion(tok, ids), sp.think_close)
+        row["tokens"] = ids                                  # later stages (Medusa data, re-scoring) need the ids
+        rows.append(row)
+    think = [r["n_think_tokens"] for r in rows if r["n_think_tokens"] is not None]
+    extra = dict(by_cap=accuracy_by_cap(tok, problems, tokens, [c for c in caps if c <= max_new]),
+                 mean_think_tokens=sum(think) / len(think) if think else None,     # over responses that closed <think>
+                 unclosed_think_rate=sum(extract_answer(r["response"]).think_closed is False for r in rows) / len(rows),
+                 strict_format_rate=sum(r["strict"] for r in rows) / len(rows))   # answered as "#### <number>"
+    return rows, extra, stats
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model", required=True, help='"base" (original Qwen3-0.6B) or a checkpoint directory')
+    ap.add_argument("--subset", choices=["val", "train", "medusa", "test"], help="subset of official train, or test")
+    ap.add_argument("--indices-file", help='json {"indices": [...]}: these official-train problems instead of --subset')
+    ap.add_argument("--final", action="store_true", help="required with --subset test (final runs only)")
+    ap.add_argument("--protocol", choices=["main", "fallback"], required=True)
+    ap.add_argument("--thinking", type=int, choices=[0, 1], help="override the protocol")
+    ap.add_argument("--max-new", type=int, help="override the protocol")
+    ap.add_argument("--dtype", choices=["float32", "bfloat16"], help="override the protocol")
+    ap.add_argument("--temperature", type=float, help="sample at this temperature instead of greedy decoding")
+    ap.add_argument("--seed", type=int, default=0, help="sampling seed")
+    ap.add_argument("--limit", type=int, help="only the first N problems")
+    ap.add_argument("--batch-size", type=int, help="rows per cohort (default: the protocol's batch size)")
+    ap.add_argument("--vram-gib", type=float, default=7.0, help="GPU memory this process may reserve")
+    ap.add_argument("--system", help="label stored in the result file (default: the model name)")
+    ap.add_argument("--out", required=True, help="result file (.json)")
+    args = ap.parse_args()
+    if (args.subset is None) == (args.indices_file is None):
+        ap.error("give exactly one of --subset and --indices-file")
+    if args.subset == "test" and not args.final:
+        ap.error("--subset test reads the official test split: final runs only, add --final")
+    t0 = time.time()
+
+    with open(REPO_ROOT / "configs" / "eval_protocol.yaml") as f:
+        config = yaml.safe_load(f)
+    protocol = config[args.protocol]
+    thinking = protocol["thinking"] if args.thinking is None else bool(args.thinking)
+    max_new = args.max_new or protocol["max_new_tokens"]
+    dtype = args.dtype or protocol["dtype"]
+    overrides = [name for name in ("thinking", "max_new", "dtype", "temperature") if getattr(args, name) is not None]
+
+    if args.indices_file:
+        with open(args.indices_file) as f:
+            indices = json.load(f)["indices"]
+        train = load_gsm8k("train")
+        problems = [train[i] for i in (indices[:args.limit] if args.limit else indices)]
+        subset = "train-indices:" + os.path.basename(args.indices_file)
+    else:
+        problems, subset = get_problems(args.subset, args.limit), args.subset
+
+    path = BASE_MODEL if args.model == "base" else args.model
+    tok = load_tokenizer()                                   # always the base tokenizer: same prompts for all systems
+    model = load_model(path, dtype)
+    # Cap this process: a cohort that is too big then fails at the cap (fastgen splits it) instead of filling the card.
+    cap = args.vram_gib * 2 ** 30
+    torch.cuda.set_per_process_memory_fraction(min(1.0, cap / torch.cuda.get_device_properties(0).total_memory))
+    # The protocol fixes the batch size (it is part of the numerics, see the module docstring). Runs that override
+    # thinking / max_new / dtype fall back to what fits.
+    batch_size = args.batch_size or (None if overrides else protocol.get("batch_size"))
+    if batch_size is None:
+        longest_prompt = max(len(encode_prompt(tok, p["question"], thinking)) for p in problems)
+        batch_size = fastgen.suggest_batch_size(model, max_new, longest_prompt, cap - torch.cuda.memory_reserved(),
+                                                thinking)
+
+    rows, extra, stats = evaluate(model, tok, problems, thinking, max_new, batch_size, args.temperature, args.seed,
+                                  config["cap_sensitivity"])
+    meta = dict(system=args.system or args.model, model=path, model_fingerprint=weights_fingerprint(model),
+                base_model=BASE_MODEL, base_revision=BASE_REVISION,
+                subset=subset, n=len(problems), protocol=args.protocol, overrides=overrides, thinking=thinking,
+                max_new_tokens=max_new, dtype=dtype,
+                decoding="greedy" if args.temperature is None else f"sample T={args.temperature} seed={args.seed}",
+                batch_size=batch_size, vram_cap_gib=args.vram_gib, prompt_suffix=PROMPT_SUFFIX,
+                torch=torch.__version__, transformers=transformers.__version__, gpu=torch.cuda.get_device_name(0),
+                wall_sec=round(time.time() - t0, 1), generation_sec=round(stats["wall_sec"], 1),
+                tokens_per_sec=round(stats["tok_per_s"], 1), peak_mem_gib=round(stats["peak_mem_gib"], 2),
+                decode_steps=stats["steps"], mean_rows_per_step=round(stats["mean_rows"], 1),
+                oom_retries=stats["oom_retries"], argv=sys.argv[1:])
+    summary = write_results(args.out, meta, rows, extra)
+    print(json.dumps(dict(out=args.out, **summary, tokens_per_sec=meta["tokens_per_sec"],
+                          peak_mem_gib=meta["peak_mem_gib"], batch_size=batch_size, wall_sec=meta["wall_sec"])))
+
+
+if __name__ == "__main__":
+    main()

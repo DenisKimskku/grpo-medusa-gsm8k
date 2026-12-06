@@ -1,0 +1,53 @@
+# GRPO on Qwen3-0.6B, thinking mode (the line we intend to submit). Starting values; tuned on validation only.
+#   python -m p2.grpo.trainer --config configs/grpo_think.yaml [--resume]
+# Every key is explained in p2/grpo/trainer.py (DEFAULTS); unknown keys are rejected.
+name: grpo_think                  # run directory: $P2_ARTIFACTS/runs/<name>/
+seed: 0
+thinking: true
+iterations: 1000
+
+# policy: frozen base model + LoRA (rank r, scale alpha / r) on every attention and MLP projection
+lora_r: 32
+lora_alpha: 64
+
+# rollouts: B problems x G samples from softmax(logits / temperature), no top-k / top-p
+temperature: 0.8
+problems_per_iter: 8              # B
+group_size: 8                     # G
+max_new_tokens: 1536              # a completion that hits this cap gets reward 0
+gen_batch_size: 64                # rows generated together (GPU memory)
+
+# reward: 1.0 for a correct "#### <number>" answer, this value for a correct answer in another form, else 0
+reward_correct_other_format: 0.8
+
+# objective
+adv_norm: mean                    # mean: r - mean (Dr. GRPO) | std: (r - mean) / std (original GRPO)
+length_norm: token                # token: mean over all generated tokens | sequence: per-sequence mean first
+clip_eps: 0.2                     # clip range of the ratio pi_new / pi_old
+kl_beta: 0.02                     # weight of the KL penalty towards the original model (0 switches it off)
+updates_per_rollout: 1            # optimizer steps per rollout; with 1 the ratio is 1 and the clip is inactive
+
+# memory use of the update
+max_tokens_per_microbatch: 12000  # rows x padded length that go through the model at once
+logprob_chunk: 1024               # positions per LM-head chunk (1024 x 151,936 logits at a time)
+
+# optimizer: AdamW on the LoRA matrices
+lr: 3.0e-6                        # write floats with a dot: YAML reads 3e-6 as a string
+warmup_iters: 20                  # linear warm-up, then constant
+grad_clip: 1.0                    # maximum gradient norm
+
+# problem sampler
+sampler: mixed                    # mixed: prefer problems whose group is likely to get mixed rewards | uniform
+sampler_prior: [0.25, 0.25]       # Beta prior (a, b) of a problem's solve rate
+sampler_decay: 0.9                # a problem's earlier rollouts are down-weighted by this factor at each new visit
+sampler_floor: 0.05               # added to every sampling weight
+sampler_init: null                # optional JSON {problem index: [n_seen, n_solved]} from earlier rollouts
+p_rephrased: 0.5                  # probability of asking a rephrased version of the question (if available)
+
+# validation and checkpoints
+eval_every: 50                    # iterations between validation runs (greedy, first eval_n problems of "val")
+eval_n: 300
+eval_max_new_tokens: 2048         # the cap configs/eval_protocol.yaml uses for this mode
+eval_at_start: true               # also validate the unchanged model before the first iteration
+save_every: 10                    # iterations between checkpoints; the last two are kept ...
+keep_every: 100                   # ... plus every keep_every-th

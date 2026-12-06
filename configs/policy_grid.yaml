@@ -1,0 +1,18 @@
+# Policies for the offline simulator (python -m p2.medusa.simulate --grid configs/policy_grid.yaml ...).
+# This file is a grid: every PolicyConfig field gets a list of alternatives and all combinations are simulated.
+# A file may instead hold an explicit list of policies, e.g. a family of thresholds for one tree shape:
+#   - {max_depth: 3, c_max: [3, 2, 2], min_accept: [0.90, 0.90, 0.90]}
+#   - {max_depth: 3, c_max: [3, 2, 2], min_accept: [0.99, 0.99, 0.99]}
+# The first policy (in a grid: the first alternative of every field) is the one used by --fit-calibrator and
+# --compare-with; for --fit-calibrator it must have no gate.
+# Gate: in a round, depth j is proposed only if the estimated probability that the round accepts depth j reaches
+# min_accept[j]. The estimate is a_j, the summed path probability of the candidates at depth j (a chain: the product
+# of the top-1 probabilities), mapped through the calibrator if one is given. a_j cannot grow with j, so equal
+# thresholds mean "go as deep as the acceptance probability stays above the threshold".
+# Entries of the per-depth lists beyond max_depth are ignored, so one list serves both depths.
+max_depth: [3, 2]
+c_max: [[1, 1, 1], [3, 2, 2]]
+mass: [[1.0, 1.0, 1.0]]
+min_accept: [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.8, 0.8, 0.8], [0.9, 0.9, 0.9], [0.95, 0.95, 0.95],
+             [0.98, 0.98, 0.98], [0.99, 0.99, 0.99], [0.995, 0.995, 0.995], [0.999, 0.999, 0.999]]
+node_budget: [64]

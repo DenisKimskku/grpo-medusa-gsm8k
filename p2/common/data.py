@@ -11,7 +11,7 @@ import json
 from functools import lru_cache
 
 from .answer import gold_answer
-from .constants import SPLIT_FILE
+from .constants import GSM8K_REVISION, SPLIT_FILE
 
 SUBSETS = ("train", "medusa", "val")
 
@@ -24,7 +24,7 @@ def problem_id(split: str, index: int) -> str:
 def load_gsm8k(split: str) -> list:
     """split: 'train' or 'test'. Returns a list of dicts: id, index, question, reference, gold."""
     from datasets import load_dataset
-    ds = load_dataset("openai/gsm8k", "main", split=split)
+    ds = load_dataset("openai/gsm8k", "main", split=split, revision=GSM8K_REVISION)
     return [dict(id=problem_id(split, i), index=i, question=r["question"], reference=r["answer"],
                  gold=gold_answer(r["answer"])) for i, r in enumerate(ds)]
 

@@ -1,0 +1,20 @@
+# Sequentially dependent heads (Ankner et al. 2024, Hydra): head k = frozen LM head applied to
+# h + MLP_k([h, E(y_{t+1}), ..., E(y_{t+k})]).
+# Starting values; every choice between runs is made on the validation subset.
+heads:
+  arch: hydra
+  n_heads: 3          # K additional heads (2..4): one backbone call can propose up to K + 1 tokens
+  width: 2048         # hidden width of every MLP layer
+  depth: 2            # hidden layers; head k has (k + 1) * 1024 inputs: 10.5 M / 12.6 M / 14.7 M parameters
+train:
+  epochs: 4
+  batch_rows: 2048    # cache rows per optimizer step
+  pool_batches: 256   # batches read from disk in one sweep and shuffled in memory (256 x 2048 rows = 1 GB)
+  logit_rows: 512     # rows whose 151,936-wide logits exist at once (GPU memory; no effect on the result)
+  lr: 1.0e-3          # peak learning rate of AdamW (linear warm-up, cosine decay)
+  weight_decay: 0.0
+  warmup_steps: 200
+  decay: 0.8          # loss weight of head k is decay^k (the value used by Medusa)
+  holdout: 0.02       # share of the problems kept out of training to monitor accuracy
+  log_every: 20       # steps between two loss entries in train_log.jsonl
+  seed: 0

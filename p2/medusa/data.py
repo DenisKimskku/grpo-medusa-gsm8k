@@ -1,0 +1,174 @@
+"""Cache of the backbone's own greedy outputs together with the final hidden states that produced them.
+The Medusa heads are trained on these rows (p2/medusa/train.py), so the backbone runs once and never during head
+training; the offline simulator (p2/medusa/simulate.py) replays them to choose a proposal policy.
+
+For a sequence with generated tokens c_0 .. c_{n-1} (c_{n-1} is the stop token unless the token cap was hit) the cache
+holds n rows: row j is the final hidden state at the position just before c_j, i.e. the state from which the base head
+predicts c_j (row 0 is the last prompt position). Additional head k at row j therefore has target tokens[j + k] and
+previous tokens tokens[j : j + k].
+
+Files in a cache directory:
+  hidden.f16   float16 [N_total, d]   hidden rows of all sequences, one after the other (opened as np.memmap)
+  tokens.npy   int32   [N_total]      generated tokens, aligned with the rows
+  offsets.npy  int64   [n_seqs + 1]   sequence i owns rows offsets[i] : offsets[i + 1]
+  meta.json    which backbone (path + weight fingerprint), subsets, problem id and question variant of every sequence,
+               generation settings, and `argmax_match`: the share of rows whose base-head argmax equals the stored token
+
+Build:  python -m p2.medusa.data --model <dir|base> --subset medusa [--subset train] [--rephrased 1] --out <dir>
+        python -m p2.medusa.data --model <dir|base> --subset val --from-results <run_eval file> --out <dir>
+The second form reuses the tokens of an evaluation run (validation problems: for policy selection, never for training).
+"""
+import argparse
+import json
+import os
+import time
+
+import numpy as np
+import torch
+
+from p2.common.constants import BASE_MODEL
+from p2.common.data import SUBSETS, get_problems
+from p2.common.modelio import load_model, load_tokenizer, weights_fingerprint
+from p2.common.prompt import encode_prompt, special_ids
+from p2.common.results import code_version, read_results
+
+
+class HiddenCache:
+    """Read-only view of a cache directory: .hidden (memmap), .tokens, .offsets, .meta."""
+
+    def __init__(self, path: str):
+        with open(os.path.join(path, "meta.json")) as f:
+            self.meta = json.load(f)
+        self.tokens = np.load(os.path.join(path, "tokens.npy"))
+        self.offsets = np.load(os.path.join(path, "offsets.npy"))
+        self.hidden = np.memmap(os.path.join(path, "hidden.f16"), dtype=np.float16, mode="r",
+                                shape=(self.meta["N_total"], self.meta["d"]))
+
+    def seq(self, i: int):
+        """(hidden rows [n, d], tokens [n]) of sequence i."""
+        a, b = self.offsets[i], self.offsets[i + 1]
+        return self.hidden[a:b], self.tokens[a:b]
+
+
+def open_cache(path: str) -> HiddenCache:
+    return HiddenCache(path)
+
+
+def length_batches(lengths: list, token_budget: int) -> list:
+    """Groups sequence indices of similar length so that a padded batch holds at most `token_budget` tokens."""
+    batches, batch = [], []
+    for i in sorted(range(len(lengths)), key=lambda i: lengths[i]):
+        if batch and (len(batch) + 1) * lengths[i] > token_budget:     # lengths[i] is the longest so far
+            batches.append(batch)
+            batch = []
+        batch.append(i)
+    return batches + [batch] if batch else batches
+
+
+@torch.no_grad()
+def write_hidden(model, prompts: list, tokens: list, hidden, offsets, pad_id: int, token_budget: int) -> int:
+    """One teacher-forced forward per sequence; fills `hidden` and returns how many rows reproduce their token."""
+    device = model.lm_head.weight.device
+    inputs = [p + t[:-1] for p, t in zip(prompts, tokens)]     # the last generated token is never an input
+    n_match = 0
+    for batch in length_batches([len(x) for x in inputs], token_budget):
+        ids = torch.full((len(batch), max(len(inputs[i]) for i in batch)), pad_id, dtype=torch.long)
+        for r, i in enumerate(batch):
+            ids[r, :len(inputs[i])] = torch.tensor(inputs[i])
+        # Padding on the right needs no attention mask: attention is causal, so no real position sees a later pad.
+        # use_cache=False: the keys/values of a whole batch would be returned otherwise and nobody reads them.
+        h = model.model(input_ids=ids.to(device), use_cache=False).last_hidden_state
+        for r, i in enumerate(batch):
+            rows = h[r, len(prompts[i]) - 1:len(inputs[i])]    # n rows; rows[j] is the state that predicts tokens[i][j]
+            greedy = model.lm_head(rows).argmax(-1)            # logits [n, 151936]: 1.2 GB for 2048 rows
+            n_match += (greedy == torch.tensor(tokens[i], device=device)).sum().item()
+            hidden[offsets[i]:offsets[i + 1]] = rows.half().cpu().numpy()
+    return n_match
+
+
+def build_cache(model, tok, problems: list, out_dir: str, *, thinking: bool, max_new: int, subsets: list,
+                model_name: str, results_file: str = None, generate=None, batch_size: int = 24,
+                token_budget: int = 8192) -> dict:
+    """problems: dicts with "id" and "question" (and "variant" for a rephrased question); one sequence per problem.
+    results_file: a p2.eval.run_eval result file; its rows ("id", "tokens") are used instead of generating, and
+    thinking / max_new must be the settings of that run (checked against its meta block where it states them).
+    generate: generation function with the signature of p2.common.fastgen.generate (the default).
+    The model must be float32: its greedy choices are then independent of batching, so the teacher-forced pass
+    reproduces them. Returns the meta dict."""
+    ids = special_ids(tok)
+    if results_file:
+        run = read_results(results_file)
+        stated = (run["meta"].get("thinking", thinking), run["meta"].get("max_new_tokens", max_new))
+        assert stated == (thinking, max_new), f"the result file was produced with thinking / max_new = {stated}"
+        by_id = {p["id"]: p for p in problems}
+        assert len(by_id) == len(problems), "result rows are matched by problem id: ids must be unique"
+        problems, tokens = [by_id[r["id"]] for r in run["results"]], [list(r["tokens"]) for r in run["results"]]
+    os.makedirs(out_dir)                                       # fails if it exists: a cache is never overwritten
+    prompts = [encode_prompt(tok, p["question"], thinking) for p in problems]
+    if not results_file:
+        if generate is None:
+            from p2.common.fastgen import generate             # imported here so that tests can run without it
+        tokens = generate(model, prompts, max_new, greedy=True, batch_size=batch_size, stop_ids=ids.stop_ids,
+                          pad_id=ids.pad_id)[0]
+
+    offsets = np.cumsum([0] + [len(t) for t in tokens], dtype=np.int64)
+    n_total, d = int(offsets[-1]), model.config.hidden_size
+    np.save(os.path.join(out_dir, "tokens.npy"), np.concatenate(tokens).astype(np.int32))
+    np.save(os.path.join(out_dir, "offsets.npy"), offsets)
+    print(f"{len(tokens)} sequences, {n_total} tokens: writing their hidden states to {out_dir}", flush=True)
+    hidden = np.memmap(os.path.join(out_dir, "hidden.f16"), dtype=np.float16, mode="w+", shape=(n_total, d))
+    n_match = write_hidden(model, prompts, tokens, hidden, offsets, ids.pad_id, token_budget)
+    hidden.flush()
+    meta = dict(model=model_name, fingerprint=weights_fingerprint(model), subsets=list(subsets),
+                ids=[p["id"] for p in problems], variants=[p.get("variant", "original") for p in problems],
+                n_seqs=len(tokens), N_total=n_total, d=d, dtype="float16",
+                generation=dict(thinking=thinking, max_new=max_new, decoding="greedy",
+                                source=results_file or "generated", backbone_dtype=str(model.lm_head.weight.dtype)),
+                argmax_match=n_match / n_total, written=time.strftime("%Y-%m-%d %H:%M:%S"),
+                code_version=code_version())
+    with open(os.path.join(out_dir, "meta.json"), "w") as f:   # written last: a cache without meta.json is incomplete
+        json.dump(meta, f, indent=1)
+    return meta
+
+
+def rephrased_problems(subset: str, originals: list) -> list:
+    """Reworded versions of the given problems of `subset`: more head-training sequences from the same problems."""
+    from p2.data.metamath import load_rephrased                # needs its data file; imported only when asked for
+    by_seed = load_rephrased(subset)                           # official train index -> [{"question", "gold"}, ...]
+    return [dict(id=p["id"], question=r["question"], variant=f"rephrased-{n}")
+            for p in originals for n, r in enumerate(by_seed.get(p["index"], []))]
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Build a hidden-state cache from a backbone's greedy outputs.")
+    ap.add_argument("--model", default="base", help="checkpoint directory, or 'base' for the original Qwen3-0.6B")
+    ap.add_argument("--subset", action="append", required=True, choices=SUBSETS)
+    ap.add_argument("--rephrased", type=int, default=0, help="1: add rephrased questions of the same problems")
+    ap.add_argument("--limit", type=int, default=None, help="first N problems of every subset (smoke runs)")
+    ap.add_argument("--thinking", type=int, default=1)
+    ap.add_argument("--max-new", type=int, default=2048, help="token cap (with --from-results: the cap of that run)")
+    ap.add_argument("--from-results", default=None, help="run_eval result file whose tokens are reused")
+    ap.add_argument("--batch-size", type=int, default=24, help="generation batch size")
+    ap.add_argument("--token-budget", type=int, default=8192, help="padded tokens per teacher-forced forward")
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+
+    problems = []
+    for subset in args.subset:
+        originals = get_problems(subset, args.limit)
+        problems += originals
+        if args.rephrased:
+            problems += rephrased_problems(subset, originals)
+    path = BASE_MODEL if args.model == "base" else args.model
+    tok = load_tokenizer()                                     # fine-tuning does not change the tokenizer
+    model = load_model(path, "float32", "cuda" if torch.cuda.is_available() else "cpu")
+    meta = build_cache(model, tok, problems, args.out, thinking=bool(args.thinking), max_new=args.max_new,
+                       subsets=args.subset, model_name=path, results_file=args.from_results,
+                       batch_size=args.batch_size, token_budget=args.token_budget)
+    print(json.dumps({k: meta[k] for k in ("n_seqs", "N_total", "argmax_match")}))
+    if meta["argmax_match"] < 0.99:
+        raise SystemExit("argmax_match is far below 1: the tokens were not produced by this model with this prompt")
+
+
+if __name__ == "__main__":
+    main()

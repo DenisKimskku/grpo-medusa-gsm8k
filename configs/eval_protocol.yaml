@@ -6,12 +6,14 @@ main:                      # thinking-mode line (the system we intend to submit)
   decoding: greedy         # one response per problem, no sampling, no voting
   max_new_tokens: 2048     # thinking tokens included
   dtype: float32
+  batch_size: 20           # rows decoded together; fixed because float32 rounding depends on it (fits 8 GB)
 
 fallback:                  # non-thinking line, trained with the same GRPO code
   thinking: false
   decoding: greedy
   max_new_tokens: 1024
   dtype: float32
+  batch_size: 32
 
 parser: lenient            # p2/common/answer.py; strict ("#### <number>" only) accuracy is reported next to it
 

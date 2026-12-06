@@ -1,0 +1,101 @@
+% Final project report. Build: TECTONIC_CACHE_DIR=... tectonic report/report.tex
+% Limit: 4-8 pages, 11pt main text. Page budget per section is given in the comments; do not exceed it.
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,booktabs,graphicx,xcolor,caption,subcaption,enumitem,microtype,multirow}
+\usepackage[hidelinks]{hyperref}
+\setlist{nosep,leftmargin=*}
+\captionsetup{font=small,skip=4pt}
+\newcommand{\todo}[1]{\textcolor{red}{[#1]}}
+
+\title{\vspace{-1.5em}Math Reasoning with GRPO and Speculative Decoding with Medusa Heads on Qwen3-0.6B\vspace{-0.5em}}
+\author{\todo{name} (\todo{student ID})}
+\date{\vspace{-1em}}
+
+\begin{document}
+\maketitle
+
+% ---------------------------------------------------------------- 0.6 page
+% Required final table (complete GSM8K test set): Original / GRPO (AR) / GRPO + Medusa
+% columns: accuracy, rho, mean tokens, S_calls. Then 3-4 sentences: what was done and the headline numbers.
+\begin{table}[h]
+\centering
+\begin{tabular}{lcccc}
+\toprule
+System & Accuracy (\%) & $\rho$ (\%) & $\bar{T}$ & $S_\text{calls}$ \\
+\midrule
+Original model & \todo{} & -- & \todo{} & -- \\
+GRPO (AR)      & \todo{} & -- & \todo{} & 1.00 \\
+GRPO + Medusa  & \todo{} & \todo{} & \todo{} & \todo{} \\
+\bottomrule
+\end{tabular}
+\caption{Final results on the complete GSM8K test set (1,319 problems). \todo{settings in one line}}
+\label{tab:main}
+\end{table}
+
+% ---------------------------------------------------------------- 0.9 page
+\section{Setup}
+% model + revision; evaluation protocol (prompt, thinking mode, greedy, cap, float32, parser: lenient/strict);
+% why these settings were fixed before training (configs/eval_protocol.yaml);
+% data: split of official train into GRPO / Medusa / validation, near-duplicate rule, excluded problems,
+% MetaMathQA rewordings, leak check.
+\todo{protocol paragraph}
+
+\paragraph{Data.} \todo{split paragraph (numbers from splits/split\_v1.json and the leak-check report)}
+
+% ---------------------------------------------------------------- 2.5 pages
+\section{Stage 1: GRPO}
+\subsection{Objective and design choices}
+% policy = temperature-tau distribution; group of G rollouts per prompt; reward; advantage (mean baseline, no std);
+% clipped surrogate + KL estimator to the original model; token-level normalisation; single update per rollout;
+% why each choice (with the references: DeepSeekMath, Dr. GRPO, DAPO).
+\todo{}
+\subsection{Implementation}
+% LoRA written from scratch (rank, targets, parameters); fast batched sampler (what makes it fast; exactness);
+% chunked LM-head loss + gradient checkpointing (memory); difficulty-aware problem sampler; checkpoint selection.
+\todo{}
+\subsection{Results}
+% table: accuracy before/after (validation and test), strict vs lenient, finished rate, mean tokens;
+% figure: training reward / validation accuracy curves; cap-sensitivity table; ablations actually run;
+% what changed in the model's behaviour (termination, length), failure analysis.
+\todo{}
+
+% ---------------------------------------------------------------- 2.7 pages
+\section{Stage 2: Medusa heads and speculative decoding}
+\subsection{Heads and training}
+% architectures (Medusa residual block vs sequentially dependent heads), shared frozen unembedding,
+% trainable parameters; training sequences (backbone's own greedy outputs on problems never used for validation),
+% targets, loss, head accuracy (top-1 / top-k).
+\todo{}
+\subsection{Candidate construction, verification and acceptance}
+% tree construction and the adaptive proposal rule; single-pass tree verification (mask, positions, cache commit);
+% acceptance = exact match with the backbone's greedy token => lossless; definition of a round, K_r, gamma_r, calls.
+\todo{}
+\subsection{Results}
+% rho, rho_j, candidate counts, T, N and S_calls for AR and Medusa; agreement with AR outputs; frontier of
+% rho vs S_calls over policies (validation); per-head participation; where proposals fail; optional timing.
+\todo{}
+
+% ---------------------------------------------------------------- 0.6 page
+\section{Reproducibility}
+% dependencies, commands, configs; GPU model, peak training memory, training time, trainable parameters; logs.
+\todo{}
+
+% ---------------------------------------------------------------- 0.3 page
+\section{Sources and reused components}
+% what is original, what is reused (libraries), papers the ideas come from, use of an AI coding assistant.
+\todo{}
+
+% ---------------------------------------------------------------- 0.4 page
+\begin{thebibliography}{9}\small
+\bibitem{deepseekmath} Z. Shao et al. DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models. arXiv:2402.03300, 2024.
+\bibitem{drgrpo} Z. Liu et al. Understanding R1-Zero-Like Training: A Critical Perspective. arXiv:2503.20783, 2025.
+\bibitem{dapo} Q. Yu et al. DAPO: An Open-Source LLM Reinforcement Learning System at Scale. arXiv:2503.14476, 2025.
+\bibitem{lora} E. Hu et al. LoRA: Low-Rank Adaptation of Large Language Models. ICLR 2022.
+\bibitem{medusa} T. Cai et al. Medusa: Simple LLM Inference Acceleration Framework with Multiple Decoding Heads. ICML 2024.
+\bibitem{hydra} Z. Ankner et al. Hydra: Sequentially-Dependent Draft Heads for Medusa Decoding. COLM 2024.
+\bibitem{specdecpp} K. Huang et al. SpecDec++: Boosting Speculative Decoding via Adaptive Candidate Lengths. arXiv:2405.19715, 2024.
+\bibitem{gsm8k} K. Cobbe et al. Training Verifiers to Solve Math Word Problems. arXiv:2110.14168, 2021.
+\bibitem{metamath} L. Yu et al. MetaMath: Bootstrap Your Own Mathematical Questions for Large Language Models. ICLR 2024.
+\end{thebibliography}
+\end{document}
