@@ -8,7 +8,7 @@ import pytest
 import torch
 from safetensors.torch import load_file
 
-from p2.common.modelio import load_tokenizer
+from p2.common.modelio import load_tokenizer, weights_fingerprint
 from p2.common.prompt import encode_prompt
 from p2.common.tiny import make_tiny_model
 from p2.medusa.data import build_cache, length_batches, open_cache
@@ -114,14 +114,24 @@ def test_cache_rows_predict_their_tokens(cache, model, tok):
     assert np.allclose(cache.seq(3)[0][0], last_prompt_state, atol=2e-3)       # row 0 = the last prompt position
 
 
+def result_file(path, rows, **meta):
+    """A file in the layout of p2/common/results.py with the meta block p2.eval.run_eval writes for a greedy run."""
+    with open(path, "w") as f:
+        json.dump(dict(meta=dict(dict(decoding="greedy", thinking=True, max_new_tokens=MAX_NEW), **meta), summary={},
+                       results=rows), f)
+    return str(path)
+
+
+def from_results(model, tok, out_dir, results_file, thinking=True):
+    return build_cache(model, tok, PROBLEMS[::-1], str(out_dir), thinking=thinking, max_new=MAX_NEW,
+                       subsets=["medusa"], model_name="tiny", token_budget=250, results_file=results_file)
+
+
 def test_cache_from_result_file_is_identical(cache, model, tok, tmp_path):
     rows = [dict(id=cache.meta["ids"][i], tokens=cache.seq(i)[1].tolist()) for i in range(len(QUESTIONS))]
-    results_file = str(tmp_path / "eval.json")
-    with open(results_file, "w") as f:                             # layout of p2/common/results.py, meta of run_eval
-        json.dump(dict(meta=dict(thinking=True, max_new_tokens=MAX_NEW), summary={}, results=rows), f)
+    results_file = result_file(tmp_path / "eval.json", rows)
     out_dir = tmp_path / "from_results"
-    meta = build_cache(model, tok, PROBLEMS[::-1], str(out_dir), thinking=True, max_new=MAX_NEW, subsets=["medusa"],
-                       model_name="tiny", token_budget=250, results_file=results_file)      # rows are matched by id
+    meta = from_results(model, tok, out_dir, results_file)                         # rows are matched by id
     other = open_cache(str(out_dir))
     assert np.array_equal(other.tokens, cache.tokens) and np.array_equal(other.offsets, cache.offsets)
     assert np.array_equal(np.asarray(other.hidden), np.asarray(cache.hidden))
@@ -130,8 +140,36 @@ def test_cache_from_result_file_is_identical(cache, model, tok, tmp_path):
     with pytest.raises(FileExistsError):                           # a cache is never overwritten in place
         build(model, tok, out_dir, results_file=results_file)
     with pytest.raises(AssertionError, match="thinking / max_new"):                # not the settings of that run
-        build_cache(model, tok, PROBLEMS, str(tmp_path / "x"), thinking=False, max_new=MAX_NEW, subsets=["medusa"],
-                    model_name="tiny", results_file=results_file)
+        from_results(model, tok, tmp_path / "x", results_file, thinking=False)
+
+
+def test_result_file_must_hold_this_models_greedy_outputs(cache, model, tok, tmp_path):
+    rows = [dict(id=cache.meta["ids"][i], tokens=cache.seq(i)[1].tolist()) for i in range(len(QUESTIONS))]
+    refused = [dict(decoding="sample T=0.6 seed=0"),               # sampled, not greedy
+               dict(max_new_tokens=MAX_NEW + 1),                   # another token cap
+               dict(dtype="bfloat16"),                             # greedy choices of another precision
+               dict(model_fingerprint="0" * 64)]                   # another backbone
+    for n, meta in enumerate(refused):
+        with pytest.raises(AssertionError, match="other settings"):
+            from_results(model, tok, tmp_path / f"refused{n}", result_file(tmp_path / "eval.json", rows, **meta))
+        assert not (tmp_path / f"refused{n}").exists()             # refused before anything is written
+    with open(tmp_path / "bare.json", "w") as f:                   # a meta block that does not say how it decoded
+        json.dump(dict(meta=dict(thinking=True, max_new_tokens=MAX_NEW), summary={}, results=rows), f)
+    with pytest.raises(AssertionError, match="other settings"):
+        from_results(model, tok, tmp_path / "bare", str(tmp_path / "bare.json"))
+    stated = result_file(tmp_path / "eval.json", rows, dtype="float32", model_fingerprint=weights_fingerprint(model))
+    assert from_results(model, tok, tmp_path / "stated", stated)["argmax_match"] == 1.0
+
+
+def test_a_failed_build_leaves_no_complete_looking_cache(cache, model, tok, tmp_path):
+    # tokens this model would not produce after these prompts (every sequence reversed): the base head does not
+    # reproduce them, so the directory must not get a meta.json and cannot be opened as a cache
+    rows = [dict(id=cache.meta["ids"][i], tokens=cache.seq(i)[1].tolist()[::-1]) for i in range(len(QUESTIONS))]
+    with pytest.raises(SystemExit, match="argmax_match = 0.0"):
+        from_results(model, tok, tmp_path / "wrong", result_file(tmp_path / "eval.json", rows))
+    assert os.path.exists(tmp_path / "wrong" / "hidden.f16") and not os.path.exists(tmp_path / "wrong" / "meta.json")
+    with pytest.raises(FileNotFoundError):
+        open_cache(str(tmp_path / "wrong"))
 
 
 def test_length_batches():

@@ -12,7 +12,8 @@ Files in a cache directory:
   tokens.npy   int32   [N_total]      generated tokens, aligned with the rows
   offsets.npy  int64   [n_seqs + 1]   sequence i owns rows offsets[i] : offsets[i + 1]
   meta.json    which backbone (path + weight fingerprint), subsets, problem id and question variant of every sequence,
-               generation settings, and `argmax_match`: the share of rows whose base-head argmax equals the stored token
+               generation settings, and `argmax_match`: the share of rows whose base-head argmax equals the stored
+               token. Written last, and only if argmax_match >= 0.99: a directory without it is not a cache
 
 Build:  python -m p2.medusa.data --model <dir|base> --subset medusa [--subset train] [--rephrased 1] --out <dir>
         python -m p2.medusa.data --model <dir|base> --subset val --from-results <run_eval file> --out <dir>
@@ -90,16 +91,20 @@ def build_cache(model, tok, problems: list, out_dir: str, *, thinking: bool, max
                 model_name: str, results_file: str = None, generate=None, batch_size: int = 24,
                 token_budget: int = 8192) -> dict:
     """problems: dicts with "id" and "question" (and "variant" for a rephrased question); one sequence per problem.
-    results_file: a p2.eval.run_eval result file; its rows ("id", "tokens") are used instead of generating, and
-    thinking / max_new must be the settings of that run (checked against its meta block where it states them).
+    results_file: a p2.eval.run_eval result file; its rows ("id", "tokens") are used instead of generating. Its meta
+    block must state greedy decoding with this thinking mode and token cap and, where it records them, float32 and
+    the weight fingerprint of `model`: the tokens have to be this model's own greedy outputs.
     generate: generation function with the signature of p2.common.fastgen.generate (the default).
     The model must be float32: its greedy choices are then independent of batching, so the teacher-forced pass
     reproduces them. Returns the meta dict."""
-    ids = special_ids(tok)
+    ids, fingerprint = special_ids(tok), weights_fingerprint(model)
     if results_file:
         run = read_results(results_file)
-        stated = (run["meta"].get("thinking", thinking), run["meta"].get("max_new_tokens", max_new))
-        assert stated == (thinking, max_new), f"the result file was produced with thinking / max_new = {stated}"
+        want = dict(decoding="greedy", thinking=thinking, max_new_tokens=max_new, dtype="float32",
+                    model_fingerprint=fingerprint)
+        stated = {k: run["meta"].get(k, v if k in ("dtype", "model_fingerprint") else None) for k, v in want.items()}
+        assert stated == want, ("the result file was produced with other settings (decoding / thinking / max_new / "
+                                f"dtype / model): it states {stated}")
         by_id = {p["id"]: p for p in problems}
         assert len(by_id) == len(problems), "result rows are matched by problem id: ids must be unique"
         problems, tokens = [by_id[r["id"]] for r in run["results"]], [list(r["tokens"]) for r in run["results"]]
@@ -119,13 +124,16 @@ def build_cache(model, tok, problems: list, out_dir: str, *, thinking: bool, max
     hidden = np.memmap(os.path.join(out_dir, "hidden.f16"), dtype=np.float16, mode="w+", shape=(n_total, d))
     n_match = write_hidden(model, prompts, tokens, hidden, offsets, ids.pad_id, token_budget)
     hidden.flush()
-    meta = dict(model=model_name, fingerprint=weights_fingerprint(model), subsets=list(subsets),
+    meta = dict(model=model_name, fingerprint=fingerprint, subsets=list(subsets),
                 ids=[p["id"] for p in problems], variants=[p.get("variant", "original") for p in problems],
                 n_seqs=len(tokens), N_total=n_total, d=d, dtype="float16",
                 generation=dict(thinking=thinking, max_new=max_new, decoding="greedy",
                                 source=results_file or "generated", backbone_dtype=str(model.lm_head.weight.dtype)),
                 argmax_match=n_match / n_total, written=time.strftime("%Y-%m-%d %H:%M:%S"),
                 code_version=code_version())
+    if meta["argmax_match"] < 0.99:                            # no meta.json: the directory stays visibly incomplete
+        raise SystemExit(f"argmax_match = {meta['argmax_match']:.4f} is far below 1: the tokens were not produced by "
+                         f"this model with this prompt. {out_dir} is left without meta.json")
     with open(os.path.join(out_dir, "meta.json"), "w") as f:   # written last: a cache without meta.json is incomplete
         json.dump(meta, f, indent=1)
     return meta
@@ -166,8 +174,6 @@ def main():
                        subsets=args.subset, model_name=path, results_file=args.from_results,
                        batch_size=args.batch_size, token_budget=args.token_budget)
     print(json.dumps({k: meta[k] for k in ("n_seqs", "N_total", "argmax_match")}))
-    if meta["argmax_match"] < 0.99:
-        raise SystemExit("argmax_match is far below 1: the tokens were not produced by this model with this prompt")
 
 
 if __name__ == "__main__":

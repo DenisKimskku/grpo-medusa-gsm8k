@@ -1,16 +1,19 @@
-"""The decode command below its argument parsing: result file, round log, shards, resuming, agreement with AR."""
+"""The decode command: result file, round log, shards, resuming, agreement with AR, and the checks that stop a run
+that could not be trusted (other backbone, other problem list, unusable AR file, wrong arguments)."""
 import glob
 import gzip
 import json
+import sys
 
 import pytest
 import torch
 
-from decoding_helpers import QUESTIONS, ScriptedHeads, greedy_ar, prompts, sometimes, tiny_backbone
-from p2.common.modelio import load_tokenizer
+from decoding_helpers import QUESTIONS, ScriptedHeads, greedy_ar, prompts, random_heads, sometimes, tiny_backbone
+from p2.common.modelio import load_tokenizer, weights_fingerprint
 from p2.common.prompt import decode_completion, special_ids
 from p2.common.results import read_results, score_completion, write_results
 from p2.medusa import decode
+from p2.medusa.heads import save_heads
 from p2.medusa.policy import PolicyConfig
 
 N = 20
@@ -28,9 +31,20 @@ def setup():
     return model, tok, heads, problems, [tokens for tokens, _ in reference]
 
 
-def run(setup, out, **kwargs):
+def run(setup, out, cfg=CFG, n_problems=3, **kwargs):
     model, tok, heads, problems, _ = setup
-    return decode.run(model, tok, heads, CFG, problems, str(out), kwargs.pop("meta", META), True, N, **kwargs)
+    return decode.run(model, tok, heads, cfg, problems[:n_problems], str(out), kwargs.pop("meta", META), True, N,
+                      **kwargs)
+
+
+def ar_file(setup, path, token_lists, n_problems=3, **meta):
+    """An AR result file in the layout of p2.eval.run_eval."""
+    model, tok, heads, problems, _ = setup
+    ids = special_ids(tok)
+    rows = [dict(score_completion(p, t, False, decode_completion(tok, t), ids.think_close), tokens=t)
+            for p, t in zip(problems[:n_problems], token_lists)]
+    write_results(str(path), dict(system="ar", **meta), rows)
+    return str(path)
 
 
 def test_shards_resume_and_result_files(setup, tmp_path, monkeypatch):
@@ -90,14 +104,117 @@ def test_shards_resume_and_result_files(setup, tmp_path, monkeypatch):
 
 def test_agreement_with_the_ar_run(setup, tmp_path):
     model, tok, heads, problems, reference = setup
-    ids = special_ids(tok)
     ar_tokens = [list(t) for t in reference]
     ar_tokens[1] = ar_tokens[1][:5] + [7] + ar_tokens[1][6:] + [8, 9]        # problem 1: differs from position 5 on
-    rows = [dict(score_completion(p, t, False, decode_completion(tok, t), ids.think_close), tokens=t)
-            for p, t in zip(problems, ar_tokens)]
-    write_results(str(tmp_path / "ar.json"), dict(system="ar"), rows)
-    summary = run(setup, tmp_path / "medusa.json", ar_results=str(tmp_path / "ar.json"))
+    summary = run(setup, tmp_path / "medusa.json", ar_results=ar_file(setup, tmp_path / "ar.json", ar_tokens))
     assert summary["ar_differing_problems"] == 1
     assert summary["ar_differences"] == [dict(id="toy-1", first_difference=5, n_tokens_ar=N + 2, n_tokens_medusa=N)]
     assert (summary["N_AR"], summary["T_AR"], summary["T_Medusa"]) == (3 * N + 2, 3 * N + 2, 3 * N)
     assert summary["S_calls"] == pytest.approx(1.0 / (summary["N_Medusa"] / (3 * N)))    # AR: one call per token
+
+
+def test_an_unusable_ar_file_stops_the_run_before_decoding(setup, tmp_path, monkeypatch):
+    reference = setup[4]
+    monkeypatch.setattr(decode, "speculative_decode", lambda *a, **k: pytest.fail("decoding was started"))
+    short = ar_file(setup, tmp_path / "short.json", reference, n_problems=2)             # problem toy-2 is not in it
+    with pytest.raises(SystemExit, match="1 of 3 problems are missing"):
+        run(setup, tmp_path / "a.json", ar_results=short)
+    meta = dict(META, model_fingerprint="abc", thinking=True, max_new_tokens=N, decoding="greedy")
+    for other in (dict(model_fingerprint="xyz"), dict(thinking=False), dict(max_new_tokens=N + 1),
+                  dict(decoding="sample T=0.6 seed=0")):                     # not the same backbone / settings
+        file = ar_file(setup, tmp_path / "other.json", reference, **other)
+        with pytest.raises(SystemExit, match=f"settings that differ: ..{next(iter(other))}"):
+            run(setup, tmp_path / "b.json", meta=meta, ar_results=file)
+    assert glob.glob(str(tmp_path / "*.part*")) == []                                    # nothing was started
+    monkeypatch.undo()
+    same = ar_file(setup, tmp_path / "same.json", reference, model_fingerprint="abc", thinking=True,
+                   dtype="float32")
+    assert run(setup, tmp_path / "c.json", meta=meta, ar_results=same)["ar_differing_problems"] == 0
+
+
+def test_another_problem_list_cannot_touch_a_finished_run(setup, tmp_path):
+    out = tmp_path / "val.json"
+    summary = run(setup, out)
+    meta = read_results(str(out))["meta"]
+    assert meta["n"] == 3 and len(meta["problem_ids_sha1"]) == 40 and summary["n"] == 3
+    with pytest.raises(SystemExit, match="other settings"):                  # e.g. the same command with --limit 2
+        run(setup, out, n_problems=2)
+    assert len(read_results(str(out))["results"]) == 3                       # the full result is still there
+    assert run(setup, out)["rho"] == summary["rho"]                          # and the full run still resumes
+
+
+def test_warning_when_a_required_head_never_takes_part(setup, tmp_path, capsys):
+    run(setup, tmp_path / "both.json")
+    assert "WARNING" not in capsys.readouterr().out
+    summary = run(setup, tmp_path / "gated.json", cfg=PolicyConfig(2, [2, 2], min_accept=[0.0, 2.0]))
+    assert summary["rounds_using_depth"][1] == 0 and summary["rounds_using_depth"][0] > 0
+    assert capsys.readouterr().out.strip() == ("WARNING: head 2 never participated: the assignment requires both "
+                                               "required heads to participate")
+    run(setup, tmp_path / "one.json", cfg=PolicyConfig(1, [2]))              # a policy that stops at depth 1
+    assert "WARNING: head 2 never participated" in capsys.readouterr().out
+
+
+def test_heads_must_belong_to_the_backbone(tmp_path):
+    record = dict(caches=[dict(fingerprint="abc"), dict(fingerprint="abc")])           # written by p2.medusa.train
+    (tmp_path / "train_metrics.json").write_text(json.dumps(record))
+    decode.check_heads_backbone(str(tmp_path), "abc")                        # trained on this backbone: fine
+    with pytest.raises(SystemExit, match="trained on another backbone"):
+        decode.check_heads_backbone(str(tmp_path), "xyz")
+    with pytest.raises(SystemExit, match="train_metrics.json is missing"):
+        decode.check_heads_backbone(str(tmp_path / "nowhere"), "abc")
+
+
+@pytest.fixture
+def command(setup, tmp_path, monkeypatch):
+    """Everything `python -m p2.medusa.decode` needs, on the tiny model: a protocol file, a heads folder as written
+    by p2.medusa.train, a policy file. Returns a function that runs the command with extra arguments."""
+    model, tok, _, problems, _ = setup
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "eval_protocol.yaml").write_text(
+        "toy: {thinking: true, decoding: greedy, max_new_tokens: 12, dtype: float32, batch_size: 20}\n")
+    heads_dir = tmp_path / "heads"
+    save_heads(random_heads(model, "hydra"), str(heads_dir))
+    record = dict(caches=[dict(fingerprint=weights_fingerprint(model))])
+    (heads_dir / "train_metrics.json").write_text(json.dumps(record))
+    (tmp_path / "policy.yaml").write_text("max_depth: 2\nc_max: [2, 2]\n")
+    monkeypatch.setattr(decode, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(decode, "load_model", lambda path, dtype, device: model)
+    monkeypatch.setattr(decode, "get_problems", lambda subset, limit=None: problems[:limit] if limit else problems)
+
+    def call(*extra, subset=("--subset", "val")):
+        monkeypatch.setattr(sys, "argv", ["decode", "--model", "tiny", "--heads", str(heads_dir), "--policy",
+                                          str(tmp_path / "policy.yaml"), "--protocol", "toy", "--out",
+                                          str(tmp_path / "out.json"), *subset, *extra])
+        decode.main()
+    return call
+
+
+def test_command_end_to_end(command, setup, tmp_path, capsys):
+    command("--limit", "2")
+    result = read_results(str(tmp_path / "out.json"))
+    meta = result["meta"]
+    assert meta["batch_size"] == 1                           # not the AR batch size of the protocol (20)
+    assert (meta["n"], meta["subset"], meta["protocol"], meta["max_new_tokens"]) == (2, "val", "toy", 12)
+    assert meta["model_fingerprint"] == weights_fingerprint(setup[0]) and len(meta["head_parameters"]) == 3
+    assert meta["policy"]["c_max"] == [2, 2] and [r["n_tokens"] for r in result["results"]] == [12, 12]
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["T_Medusa"] == 24
+    for r, prompt in zip(result["results"], prompts(2)):     # the command's output is the AR greedy output
+        assert r["tokens"] == greedy_ar(setup[0], prompt, 12)[0]
+
+
+def test_command_refuses_heads_of_another_backbone(command, tmp_path):
+    (tmp_path / "heads" / "train_metrics.json").write_text(json.dumps(dict(caches=[dict(fingerprint="other")])))
+    with pytest.raises(SystemExit, match="trained on another backbone"):
+        command()
+    assert not (tmp_path / "out.json").exists()
+
+
+@pytest.mark.parametrize("arguments, subset", [
+    (("--limit", "0"), ("--subset", "val")),                 # 0 used to mean "all problems"
+    ((), ()),                                                # neither --subset nor --indices-file
+    ((), ("--subset", "val", "--indices-file", "x.json")),   # both
+    ((), ("--subset", "test"))])                             # the test split without --final
+def test_command_rejects_wrong_arguments(command, arguments, subset, tmp_path):
+    with pytest.raises(SystemExit) as error:
+        command(*arguments, subset=subset)
+    assert error.value.code == 2 and not (tmp_path / "out.json").exists()

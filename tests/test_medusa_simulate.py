@@ -1,18 +1,25 @@
 """Offline simulator against the real decoder on a tiny backbone: with the same heads and the same policy the
 simulator must return the decoder's round log without running the backbone."""
+import gzip
 import json
+import sys
 
 import numpy as np
 import pytest
 import torch
 
-from decoding_helpers import POLICIES, ScriptedHeads, greedy_ar, prompts, random_heads, sometimes, tiny_backbone
-from p2.medusa.data import open_cache
+from decoding_helpers import (POLICIES, QUESTIONS, ScriptedHeads, greedy_ar, prompts, random_heads, sometimes,
+                              tiny_backbone)
+from p2.common.constants import REPO_ROOT
+from p2.common.modelio import load_tokenizer, weights_fingerprint
+from p2.medusa import simulate as simulate_module
+from p2.medusa.data import build_cache, open_cache
 from p2.medusa.decode import head_candidates, speculative_decode
+from p2.medusa.heads import save_heads
 from p2.medusa.metrics import summarize_rounds
 from p2.medusa.policy import PolicyConfig
-from p2.medusa.simulate import (TABLE_HEADER, compare_logs, fit_calibrators, grid_configs, load_sequences, simulate,
-                                sweep, table_line)
+from p2.medusa.simulate import (TABLE_HEADER, compare_logs, fit_calibrators, grid_configs, load_sequences,
+                                require_training_pool, simulate, sweep, sweep_cache, table_line)
 
 N = 24
 
@@ -120,6 +127,46 @@ def test_sweep_matches_decoder_metrics_and_marks_the_frontier(setup):
     assert len(load_sequences(MemoryCache(setup[2]), heads, [1], "cpu", limit=1)) == 1
 
 
+def test_sweep_over_a_cache_builds_one_table_per_tree_shape(setup, monkeypatch):
+    heads = setup[3]["mixed_rank2"]
+    configs = [POLICIES["wide"], POLICIES["chain2"], POLICIES["gated_tree"],
+               PolicyConfig(2, [3, 3], min_accept=[0.3, 0.3]), POLICIES["adaptive"],
+               PolicyConfig(2, [16, 16], node_budget=40)]
+    widths = []
+
+    def recording(cache, heads, c_max, *args):
+        widths.append(c_max)
+        return load_sequences(cache, heads, c_max, *args)
+
+    monkeypatch.setattr(simulate_module, "load_sequences", recording)
+    rows, logs = sweep_cache(MemoryCache(setup[2]), heads, configs, (), N, "cpu")
+    assert widths == [[3, 3], [1, 1], [3, 3, 2], [3, 2, 2], [16, 16]]        # each shape once, never a mixed table
+    for cfg, row in zip(configs, rows):                      # rows in the order of the policies, equal to the decoder
+        rounds, calls, t = check_against_decoder(setup, heads, cfg)
+        expected = summarize_rounds(rounds, t, t, calls, t, cfg.max_depth)
+        assert {k: row[k] for k in expected} == expected and row["policy"]["c_max"] == cfg.c_max
+    for row in rows:                                         # the frontier is marked over all shapes together
+        beaten = any(o["rho"] >= row["rho"] and o["S_calls"] >= row["S_calls"]
+                     and (o["rho"], o["S_calls"]) != (row["rho"], row["S_calls"]) for o in rows)
+        assert row["frontier"] == (not beaten)
+    first = [simulate(tokens, table, configs[0], (), N)[0] for tokens, table in
+             load_sequences(MemoryCache(setup[2]), heads, [3, 3], "cpu")]
+    assert logs == first and 38 < rows[5]["mean_nodes_per_round"] <= 40      # the wide tree fills its budget of 40
+
+
+def test_calibrators_are_fitted_on_training_pool_caches_only(monkeypatch):
+    pool = dict(train=[dict(id="gsm8k-train-0001")], medusa=[dict(id="gsm8k-train-0002"), dict(id="gsm8k-train-0003")])
+    monkeypatch.setattr(simulate_module, "get_problems", lambda subset: pool[subset])
+    require_training_pool(dict(subsets=["medusa"], ids=["gsm8k-train-0002", "gsm8k-train-0003", "gsm8k-train-0002"]))
+    require_training_pool(dict(subsets=["train", "medusa"], ids=["gsm8k-train-0001"]))
+    with pytest.raises(SystemExit, match="held-out"):        # a validation cache
+        require_training_pool(dict(subsets=["val"], ids=["gsm8k-train-0002"]))
+    with pytest.raises(SystemExit, match="held-out"):        # a mixed cache
+        require_training_pool(dict(subsets=["medusa", "val"], ids=["gsm8k-train-0002"]))
+    with pytest.raises(SystemExit, match="held-out"):        # an old cache: one of its problems left the training pool
+        require_training_pool(dict(subsets=["medusa"], ids=["gsm8k-train-0002", "gsm8k-train-0777"]))
+
+
 def test_calibrators_fitted_from_a_log_drive_the_gate(setup):
     heads = setup[3]["mixed"]
     rounds, _, _ = check_against_decoder(setup, heads, PolicyConfig(3, [2, 2, 2]))      # no gate: unbiased samples
@@ -202,3 +249,89 @@ def test_policies_from_a_grid_or_from_a_list(tmp_path):
     configs = grid_configs(str(tmp_path / "list.yaml"))
     assert [(c.max_depth, c.c_max, c.min_accept, c.node_budget) for c in configs] == [
         (3, [3, 2, 2], [0.9, 0.9, 0.9], 64), (3, [3, 2, 2], [0.99, 0.99, 0.99], 8), (2, [1, 1], [0.0, 0.0], 64)]
+
+
+def test_the_example_policy_file_loads():
+    configs = grid_configs(str(REPO_ROOT / "configs" / "policy_grid.yaml"))
+    assert configs[0].min_accept == [0.0, 0.0, 0.0]          # the first policy has no gate (calibrator fit)
+    shapes = {(tuple(c.c_max[:c.max_depth]), c.node_budget, c.min_accept[0]) for c in configs}
+    assert {((16, 7), 64, 0.0), ((16, 7), 64, 0.9), ((16, 16), 128, 0.0), ((16, 16), 128, 0.9)} <= shapes
+    assert {((1, 1), 64, 0.0), ((1, 1, 1), 64, 0.999), ((3, 2, 2), 64, 0.9)} <= shapes and len(configs) == 20
+
+
+@pytest.fixture
+def command(setup, tmp_path, monkeypatch):
+    """Everything `python -m p2.medusa.simulate` needs, on the tiny model: caches written by p2.medusa.data (one of
+    training-pool problems, one of validation problems), a heads folder as written by p2.medusa.train, a policy file.
+    Returns a function that runs the command with extra arguments."""
+    model, _, sequences, _ = setup
+    problems = [dict(id=f"toy-{i}", question=q) for i, q in enumerate(QUESTIONS[:2])]
+    for subset in ("medusa", "val"):
+        build_cache(model, load_tokenizer(), problems, str(tmp_path / subset), thinking=True, max_new=N,
+                    subsets=[subset], model_name="tiny",
+                    generate=lambda model, prompts, max_new, **k: ([G for G, _ in sequences], [False, False], {}))
+    heads_dir = tmp_path / "heads"
+    save_heads(random_heads(model, "hydra"), str(heads_dir))
+    record = dict(caches=[dict(fingerprint=weights_fingerprint(model))])
+    (heads_dir / "train_metrics.json").write_text(json.dumps(record))
+    (tmp_path / "policies.yaml").write_text("- {max_depth: 2, c_max: [2, 2]}\n"
+                                            "- {max_depth: 2, c_max: [1, 1], min_accept: [0.0, 2.0]}\n"
+                                            "- {max_depth: 3, c_max: [3, 2, 2], min_accept: [0.5, 0.3, 0.2]}\n")
+    monkeypatch.setattr(simulate_module, "load_model", lambda path, dtype, device: model)
+    monkeypatch.setattr(simulate_module, "get_problems", lambda subset: problems)        # "our training pool"
+
+    def call(*extra, cache="medusa"):
+        monkeypatch.setattr(sys, "argv", ["simulate", "--cache", str(tmp_path / cache), "--heads", str(heads_dir),
+                                          "--model", "tiny", "--policies", str(tmp_path / "policies.yaml"), "--out",
+                                          str(tmp_path / "sweep.json"), *extra])
+        simulate_module.main()
+    return call
+
+
+def test_command_end_to_end(command, setup, tmp_path, capsys):
+    model, prompt_list, _, _ = setup
+    command("--fit-calibrator", str(tmp_path / "cal.json"))
+    out = capsys.readouterr().out.splitlines()
+    table = json.loads((tmp_path / "sweep.json").read_text())
+    assert table["n_sequences"] == 2 and len(table["rows"]) == 3
+    for row in table["rows"]:
+        assert {"rho", "rho_j", "S_calls", "S_calls_per_branch", "rho_fixed_depth", "fraction_using_depth",
+                "mean_nodes_per_round", "rounds_by_gamma", "frontier", "policy"} <= set(row)
+    assert out.count(TABLE_HEADER) == 1 and sum(line.count(" | ") == 9 for line in out) == 4
+    # the second policy never lets head 2 through: the warning follows its line of the table
+    gated = next(i for i, line in enumerate(out) if line.endswith("2 [1, 1] [1.0, 1.0] [0.0, 2.0] 64"))
+    assert out[gated + 1].strip() == ("WARNING: head 2 never participated: the assignment requires both required "
+                                      "heads to participate") and sum("WARNING" in line for line in out) == 1
+    calibrators = json.loads((tmp_path / "cal.json").read_text())            # fitted on the first policy (2 depths)
+    assert len(calibrators) == 2 and all(set(c) == {"x", "y"} for c in calibrators)
+
+    # the decoder's round log of the first policy, compared with the simulation of the same policy
+    heads = simulate_module.load_heads(str(tmp_path / "heads"), model)
+    with gzip.open(tmp_path / "rounds.jsonl.gz", "wt") as f:
+        for i, prompt in enumerate(prompt_list):
+            rounds = speculative_decode(model, heads, prompt, N, PolicyConfig(2, [2, 2]), ())[1]
+            f.write(json.dumps(dict(id=f"toy-{i}", rounds=rounds)) + "\n")
+    command("--compare-with", str(tmp_path / "rounds.jsonl.gz"), "--limit", "2")
+    assert "rounds identical" in capsys.readouterr().out.splitlines()[-1]
+
+
+def test_command_fits_nothing_on_held_out_sequences(command, tmp_path, monkeypatch):
+    monkeypatch.setattr(simulate_module, "load_model", lambda *a: pytest.fail("the model was loaded"))
+    with pytest.raises(SystemExit, match="held-out"):
+        command("--fit-calibrator", str(tmp_path / "cal.json"), cache="val")
+    assert not (tmp_path / "cal.json").exists() and not (tmp_path / "sweep.json").exists()
+    with pytest.raises(SystemExit) as error:                 # 0 used to mean "all sequences"
+        command("--limit", "0")
+    assert error.value.code == 2
+    (tmp_path / "policies.yaml").write_text("- {max_depth: 2, c_max: [1, 1], min_accept: [0.5, 0.5]}\n")
+    with pytest.raises(SystemExit) as error:                 # samples of a gated policy would be biased
+        command("--fit-calibrator", str(tmp_path / "cal.json"))
+    assert error.value.code == 2 and not (tmp_path / "cal.json").exists()
+
+
+def test_command_sweeps_a_validation_cache_and_checks_the_heads(command, tmp_path, capsys):
+    command(cache="val")                                     # choosing thresholds on validation stays possible
+    assert len(json.loads((tmp_path / "sweep.json").read_text())["rows"]) == 3
+    (tmp_path / "heads" / "train_metrics.json").write_text(json.dumps(dict(caches=[dict(fingerprint="other")])))
+    with pytest.raises(SystemExit, match="trained on another backbone"):
+        command()

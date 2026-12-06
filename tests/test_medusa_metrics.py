@@ -1,7 +1,7 @@
 """Acceptance and call metrics on hand-made round logs (definitions of the assignment, slide "Stage 2 metrics")."""
 import pytest
 
-from p2.medusa.metrics import rho, rho_j, s_calls, summarize_rounds
+from p2.medusa.metrics import participation_warnings, rho, rho_j, s_calls, summarize_rounds
 
 def _round(gamma, k, nodes, leaves, per_depth, q, ended_early=False):
     return dict(gamma=gamma, K=k, nodes=nodes, leaves=leaves, per_depth=per_depth, q=q, ended_early=ended_early)
@@ -60,3 +60,17 @@ def test_summary_without_rounds():
     # a problem whose first token is the stop token: one call (the prefill), one token, no round
     s = summarize_rounds([], n_ar=1, t_ar=1, n_medusa=1, t_medusa=1, max_depth=2)
     assert (s["rho"], s["rounds"], s["S_calls"], s["rounds_by_gamma"]) == (0.0, 0, 1.0, [0, 0, 0])
+
+
+def test_participation_warnings_name_the_heads_that_never_took_part():
+    required = ": the assignment requires both required heads to participate"
+    assert participation_warnings(summarize_rounds(ROUNDS, 10, 10, 6, 10, 2)) == []       # heads 1 and 2 were used
+    # a policy with three heads whose gate never let depth 2 or 3 through
+    gated = summarize_rounds([_round(1, 1, 1, 1, [1], [0.9]), _round(0, 0, 0, 1, [], [])], 3, 3, 3, 3, 3)
+    assert participation_warnings(gated) == ["WARNING: head 2 never participated" + required,
+                                             "WARNING: head 3 never participated although the policy uses it"]
+    # a policy that stops at depth 1: head 2 is required all the same
+    one_head = summarize_rounds([_round(1, 1, 1, 1, [1], [0.9])], 2, 2, 2, 2, 1)
+    assert participation_warnings(one_head) == ["WARNING: head 2 never participated" + required]
+    assert participation_warnings(summarize_rounds([], 1, 1, 1, 1, 2)) == [
+        "WARNING: head 1 never participated" + required, "WARNING: head 2 never participated" + required]

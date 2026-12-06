@@ -5,7 +5,8 @@ hidden states that produced them are cached (data.py: row j is the state from wh
 round with base token c_j is fully determined: the heads read row j, the policy builds the same tree as in the decoder,
 and the backbone's greedy token after an accepted node at depth d is c_{j+d+1}. After K accepted tokens the bonus token
 is c_{j+K+1}, the base token of the next round. Policies can therefore be compared in seconds per policy: the head
-candidates are computed once per row (head_candidates, batched over rows), then every policy is replayed in Python.
+candidates are computed once per row and tree shape (head_candidates, batched over rows), then every policy is
+replayed in Python.
 
 The cache stores float16 hidden states and the decoder computes them in float32. A simulated log can therefore differ
 from the real one where a probability is within rounding distance of a threshold or two candidates are almost tied
@@ -15,7 +16,8 @@ from the run that produced the cached tokens); compare_logs measures how often t
 Run:  python -m p2.medusa.simulate --cache <dir> --heads <dir> --model <dir|base> --grid configs/policy_grid.yaml
           --out <sweep.json> [--limit N] [--fit-calibrator <calibrator.json>] [--compare-with <decode round log>]
 --grid (or --policies) names a YAML file with either a list of policies or, for every PolicyConfig field, a list of
-alternatives; the first policy is the one --fit-calibrator and --compare-with refer to.
+alternatives; the first policy is the one --fit-calibrator and --compare-with refer to. --fit-calibrator accepts
+only caches of train / medusa problems (nothing is fitted on held-out sequences) and a first policy without gate.
 """
 import argparse
 import gzip
@@ -28,13 +30,14 @@ import torch
 import yaml
 
 from p2.common.constants import BASE_MODEL
+from p2.common.data import get_problems
 from p2.common.modelio import load_model, load_tokenizer, weights_fingerprint
 from p2.common.prompt import special_ids
 
 from .data import open_cache
-from .decode import candidates_at, head_candidates
+from .decode import candidates_at, check_heads_backbone, head_candidates
 from .heads import load_heads
-from .metrics import round_record, summarize_rounds
+from .metrics import participation_warnings, round_record, summarize_rounds
 from .policy import PolicyConfig, accepted_path, build_tree, fit_calibrator
 
 
@@ -71,7 +74,7 @@ def load_sequences(cache, heads, c_max: list, device: str, limit: int = None, ba
 
 def sweep(sequences: list, configs: list, stop_ids, max_new: int) -> list:
     """One row per policy: its settings and its metrics over all sequences (N_AR = T_AR = number of cached tokens).
-    `frontier` marks the policies for which no other policy has both a higher rho and a higher S_calls."""
+    sequences: output of load_sequences with a table at least as wide as every policy's c_max."""
     t = sum(len(tokens) for tokens, _ in sequences)
     rows = []
     for cfg in configs:
@@ -81,10 +84,44 @@ def sweep(sequences: list, configs: list, stop_ids, max_new: int) -> list:
             rounds += log
             calls += n
         rows.append(dict(policy=asdict(cfg), **summarize_rounds(rounds, t, t, calls, t, cfg.max_depth)))
+    return mark_frontier(rows)
+
+
+def mark_frontier(rows: list) -> list:
+    """Sets row["frontier"]: no other row has both a rho and an S_calls at least as high (and one of them higher)."""
     for row in rows:
         row["frontier"] = not any(o["rho"] >= row["rho"] and o["S_calls"] >= row["S_calls"]
                                   and (o["rho"], o["S_calls"]) != (row["rho"], row["S_calls"]) for o in rows)
     return rows
+
+
+def sweep_cache(cache, heads, configs: list, stop_ids, max_new: int, device: str, limit: int = None) -> tuple:
+    """Sweep of policies with any tree shapes over a cache. Returns (one row per policy, in the order of `configs`;
+    the round logs of the first policy, one per sequence).
+    Every tree shape (c_max up to max_depth) gets its own candidate table. One table for all policies would have to
+    be as wide as the widest of them at every depth, and its number of paths is the product of the widths: [16, 16]
+    next to [3, 2, 2] would mean 256 evaluations of head 3 per row instead of 6."""
+    def shape(cfg):
+        return tuple(cfg.c_max[:cfg.max_depth])
+
+    indexed, logs = [], None
+    for wanted in dict.fromkeys(shape(cfg) for cfg in configs):          # the shapes, in order of first appearance
+        sequences = load_sequences(cache, heads, list(wanted), device, limit)
+        members = [i for i, cfg in enumerate(configs) if shape(cfg) == wanted]
+        indexed += zip(members, sweep(sequences, [configs[i] for i in members], stop_ids, max_new))
+        if logs is None:                                                 # the first shape is the first policy's
+            logs = [simulate(tokens, table, configs[0], stop_ids, max_new)[0] for tokens, table in sequences]
+    return mark_frontier([row for _, row in sorted(indexed, key=lambda pair: pair[0])]), logs
+
+
+def require_training_pool(meta: dict):
+    """Course rule: nothing is fitted on held-out problems. Stops unless the cache holds train / medusa sequences
+    only: by its label and, because a cache can be older than the split file, by its problem ids (the two checks of
+    p2.medusa.train)."""
+    allowed = {p["id"] for subset in ("train", "medusa") for p in get_problems(subset)}
+    if not (set(meta["subsets"]) <= {"train", "medusa"} and set(meta["ids"]) <= allowed):
+        raise SystemExit("--fit-calibrator needs a cache of train / medusa problems only: nothing is fitted on "
+                         "held-out sequences (thresholds can still be chosen on a validation cache by sweeping)")
 
 
 def fit_calibrators(rounds: list, max_depth: int, min_count: int = 1000) -> list:
@@ -150,27 +187,33 @@ def main():
     ap.add_argument("--fit-calibrator", default=None, help="write calibrators fitted on the log of the first policy")
     ap.add_argument("--compare-with", default=None, help="round log of p2.medusa.decode run with the first policy")
     args = ap.parse_args()
+    if args.limit is not None and args.limit < 1:
+        ap.error("--limit must be at least 1")
 
     cache, configs = open_cache(args.cache), grid_configs(args.grid)
+    if args.fit_calibrator:
+        if any(configs[0].min_accept[:configs[0].max_depth]):
+            ap.error("--fit-calibrator fits on the log of the first policy: that policy must have no gate")
+        require_training_pool(cache.meta)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = load_model(BASE_MODEL if args.model == "base" else args.model, "float32", device)
-    assert weights_fingerprint(model) == cache.meta["fingerprint"], "the cache was built from another backbone"
+    fingerprint = weights_fingerprint(model)
+    assert fingerprint == cache.meta["fingerprint"], "the cache was built from another backbone"
+    check_heads_backbone(args.heads, fingerprint)
     heads = load_heads(args.heads, model).eval()
+    assert max(cfg.max_depth for cfg in configs) <= heads.n_heads
     stop_ids, max_new = special_ids(load_tokenizer()).stop_ids, cache.meta["generation"]["max_new"]
-    depth = max(cfg.max_depth for cfg in configs)
-    assert depth <= heads.n_heads
-    widths = [max(cfg.c_max[j] for cfg in configs if cfg.max_depth > j) for j in range(depth)]
-    sequences = load_sequences(cache, heads, widths, device, args.limit)
 
-    rows = sorted(sweep(sequences, configs, stop_ids, max_new), key=lambda r: -r["rho"])
+    rows, logs = sweep_cache(cache, heads, configs, stop_ids, max_new, device, args.limit)
+    rows = sorted(rows, key=lambda r: -r["rho"])
     with open(args.out, "w") as f:
-        json.dump(dict(cache=args.cache, heads=args.heads, n_sequences=len(sequences), rows=rows), f, indent=1)
+        json.dump(dict(cache=args.cache, heads=args.heads, n_sequences=len(logs), rows=rows), f, indent=1)
     print(TABLE_HEADER)
     for row in rows:
         print(table_line(row))
+        for warning in participation_warnings(row):
+            print("    " + warning)
 
-    if args.fit_calibrator or args.compare_with:               # both use the per-problem logs of the first policy
-        logs = [simulate(tokens, table, configs[0], stop_ids, max_new)[0] for tokens, table in sequences]
     if args.fit_calibrator:
         with open(args.fit_calibrator, "w") as f:
             json.dump(fit_calibrators([r for log in logs for r in log], configs[0].max_depth), f)

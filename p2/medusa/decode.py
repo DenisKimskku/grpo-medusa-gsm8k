@@ -13,8 +13,10 @@ one backbone forward pass (one target call):
 Call counting: the prefill is one target call and every round is one; no call is made after the final token. This is
 the convention under which AR greedy decoding needs exactly one call per generated token.
 
-Run:  python -m p2.medusa.decode --model <dir|base> --heads <dir> --policy configs/policy_chain.yaml --subset val
-          --out <file.json> [--limit N] [--indices-file f] [--shard i/n] [--ar-results <run_eval file>]
+Run:  python -m p2.medusa.decode --model <dir|base> --heads <dir> --policy configs/policy_chain.yaml --out <file.json>
+          (--subset val | --subset test --final | --indices-file f) [--limit N] [--shard i/n]
+          [--ar-results <run_eval file>]
+--heads must be the output folder of p2.medusa.train for this very backbone (its weight fingerprint is checked).
 """
 import argparse
 import glob
@@ -35,7 +37,7 @@ from p2.common.prompt import decode_completion, encode_prompt, special_ids
 from p2.common.results import read_results, score_completion, write_results
 
 from .heads import count_parameters, load_heads
-from .metrics import round_record, summarize_rounds
+from .metrics import participation_warnings, round_record, summarize_rounds
 from .policy import PolicyConfig, Tree, accepted_path, build_tree, load_policy
 
 
@@ -157,6 +159,31 @@ def read_parts(out: str, run_id: str) -> dict:
     return rows
 
 
+def check_heads_backbone(heads_dir: str, fingerprint: str):
+    """Stops unless the heads were trained on the backbone with this weight fingerprint (p2.medusa.train records the
+    backbone of its caches in train_metrics.json). Heads of another backbone would decode without any error, only
+    with an acceptance rate near zero."""
+    path = os.path.join(heads_dir, "train_metrics.json")
+    if not os.path.exists(path):
+        raise SystemExit(f"{path} is missing: --heads must be the output folder of p2.medusa.train")
+    with open(path) as f:
+        trained_on = sorted({cache["fingerprint"] for cache in json.load(f)["caches"]})
+    if trained_on != [fingerprint]:
+        raise SystemExit(f"the heads in {heads_dir} were trained on another backbone: {trained_on}, not {fingerprint}")
+
+
+def check_ar_results(ar_file: str, ids: list, meta: dict):
+    """Run before decoding, so that hours of work are not lost on a file that cannot be compared: the AR result file
+    must hold every problem and, where both files state it, the same backbone and decoding settings."""
+    ar = read_results(ar_file)
+    missing = set(ids) - {r["id"] for r in ar["results"]}
+    different = [k for k in ("model_fingerprint", "thinking", "max_new_tokens", "dtype", "decoding")
+                 if k in meta and k in ar["meta"] and meta[k] != ar["meta"][k]]
+    if missing or different:
+        raise SystemExit(f"{ar_file} cannot be compared with this run: {len(missing)} of {len(ids)} problems are "
+                         f"missing, settings that differ: {different}")
+
+
 def compare_with_ar(rows: list, ar_file: str) -> dict:
     """Token-level agreement with the AR greedy run of the same model (result file of p2.eval.run_eval)."""
     ar = {r["id"]: r["tokens"] for r in read_results(ar_file)["results"]}
@@ -174,8 +201,14 @@ def run(model, tok, heads, cfg: PolicyConfig, problems: list, out: str, meta: di
         shard: tuple = (0, 1), ar_results: str = None):
     """Decodes the problems of this shard (problems[i::n]), appending one line per problem to a part file next to
     `out`. Once the part files of all shards cover every problem, writes the result file `out` and the per-round log
-    `out`.rounds.jsonl.gz and returns the summary. Starting the same command again continues an interrupted run."""
-    run_id = hashlib.sha1(json.dumps(meta, sort_keys=True).encode()).hexdigest()[:12]     # identifies the settings
+    `out`.rounds.jsonl.gz and returns the summary. Starting the same command again continues an interrupted run.
+    The settings in `meta` and the problem list identify the run: part files of any other run (another policy, a
+    smaller --limit, ...) are refused, so they can neither be mixed in nor make this call overwrite a full result."""
+    ids = [p["id"] for p in problems]
+    meta = dict(meta, n=len(ids), problem_ids_sha1=hashlib.sha1(" ".join(ids).encode()).hexdigest())
+    run_id = hashlib.sha1(json.dumps(meta, sort_keys=True).encode()).hexdigest()[:12]
+    if ar_results:
+        check_ar_results(ar_results, ids, meta)
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     done = read_parts(out, run_id)
     with open(f"{out}.part{shard[0]}of{shard[1]}.jsonl", "a") as f:
@@ -201,7 +234,10 @@ def run(model, tok, heads, cfg: PolicyConfig, problems: list, out: str, meta: di
                                   n_medusa=sum(r["target_calls"] for r in rows), t_medusa=t_medusa,
                                   max_depth=cfg.max_depth))
     extra["decode_seconds"] = sum(r["seconds"] for r in rows)        # batch size 1, summed over all shards
-    return write_results(out, meta, rows, extra)
+    summary = write_results(out, meta, rows, extra)
+    for warning in participation_warnings(summary):
+        print(warning)
+    return summary
 
 
 def main():
@@ -218,10 +254,12 @@ def main():
     ap.add_argument("--shard", default="0/1", help="i/n: decode every n-th problem starting at i (parallel processes)")
     ap.add_argument("--ar-results", default=None, help="AR greedy result file of the same model, for agreement")
     args = ap.parse_args()
-    if not (args.subset or args.indices_file):
-        ap.error("give --subset or --indices-file")
+    if (args.subset is None) == (args.indices_file is None):
+        ap.error("give exactly one of --subset and --indices-file")
     if args.subset == "test" and not args.final:
         ap.error("--subset test reads the official test split: final runs only, add --final")
+    if args.limit is not None and args.limit < 1:
+        ap.error("--limit must be at least 1")
 
     with open(REPO_ROOT / "configs" / "eval_protocol.yaml") as f:
         protocol = yaml.safe_load(f)[args.protocol]
@@ -235,13 +273,15 @@ def main():
     path = BASE_MODEL if args.model == "base" else args.model
     tok = load_tokenizer()                                   # fine-tuning does not change the tokenizer
     model = load_model(path, protocol["dtype"], "cuda" if torch.cuda.is_available() else "cpu")
+    fingerprint = weights_fingerprint(model)                 # identifies the exact weights (caches record the same)
+    check_heads_backbone(args.heads, fingerprint)
     heads = load_heads(args.heads, model).eval()
     cfg = load_policy(args.policy)
-    # The fingerprints identify the exact weights (a hidden-state cache records the same one for its backbone).
-    meta = dict(system="medusa", model=path, model_fingerprint=weights_fingerprint(model), heads=args.heads,
+    settings = dict(protocol, batch_size=1)                  # one problem at a time (the protocol's value: AR runs)
+    meta = dict(system="medusa", model=path, model_fingerprint=fingerprint, heads=args.heads,
                 heads_fingerprint=weights_fingerprint(heads), heads_config=heads.config,
                 head_parameters=count_parameters(heads), policy=asdict(cfg), subset=subset,
-                protocol=args.protocol, **protocol)
+                protocol=args.protocol, **settings)
     summary = run(model, tok, heads, cfg, problems, args.out, meta, protocol["thinking"], protocol["max_new_tokens"],
                   tuple(int(x) for x in args.shard.split("/")), args.ar_results)
     if summary:

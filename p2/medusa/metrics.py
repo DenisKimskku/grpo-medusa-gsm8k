@@ -62,3 +62,13 @@ def summarize_rounds(rounds: list, n_ar: int, t_ar: int, n_medusa: int, t_medusa
         # head participation: in how many rounds head j (depth j) was used at all
         rounds_using_depth=[sum(r["gamma"] >= j for r in rounds) for j in depths],
         fraction_using_depth=[sum(r["gamma"] >= j for r in rounds) / R for j in depths])
+
+
+def participation_warnings(summary: dict) -> list:
+    """One warning per head that never took part in a verification round. Heads 1 and 2 are required by the
+    assignment ("both required heads must participate in speculative decoding"), also if the policy stops at depth 1;
+    a deeper head is reported only if the policy asked for it."""
+    used = summary["rounds_using_depth"]
+    return [f"WARNING: head {j} never participated" + (": the assignment requires both required heads to participate"
+                                                      if j <= 2 else " although the policy uses it")
+            for j in range(1, max(len(used), 2) + 1) if j > len(used) or used[j - 1] == 0]
