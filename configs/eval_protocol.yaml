@@ -1,0 +1,25 @@
+# Evaluation protocol. Fixed on 2026-12-06, before any GRPO training run existed (see the git history of this file).
+# The same settings are used for the original model and for every trained model that is compared with it.
+
+main:                      # thinking-mode line (the system we intend to submit)
+  thinking: true
+  decoding: greedy         # one response per problem, no sampling, no voting
+  max_new_tokens: 2048     # thinking tokens included
+  dtype: float32
+
+fallback:                  # non-thinking line, trained with the same GRPO code
+  thinking: false
+  decoding: greedy
+  max_new_tokens: 1024
+  dtype: float32
+
+parser: lenient            # p2/common/answer.py; strict ("#### <number>" only) accuracy is reported next to it
+
+# Reported for transparency, never used to pick the cap: accuracy when a response is cut after N generated tokens.
+# Greedy decoding makes this free: the first N tokens of a 2048-token run are the N-token run.
+cap_sensitivity: [512, 768, 1024, 1280, 1536, 2048]
+
+# Which line is submitted (decided on the validation subset only):
+#   the thinking-mode GRPO model, if it beats the original model by at least 3.0 points under `main`;
+#   otherwise the non-thinking GRPO model, compared with the original model under `fallback`.
+submission_rule_min_gain_points: 3.0
