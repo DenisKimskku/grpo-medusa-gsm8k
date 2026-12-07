@@ -19,7 +19,7 @@ parser: lenient            # p2/common/answer.py; strict ("#### <number>" only) 
 
 # Reported for transparency, never used to pick the cap: accuracy when a response is cut after N generated tokens.
 # Greedy decoding makes this free: the first N tokens of a 2048-token run are the N-token run.
-cap_sensitivity: [512, 768, 1024, 1280, 1536, 2048]
+cap_sensitivity: [512, 768, 1024, 1280, 1536, 2048, 3072, 4096]
 
 # Which line is submitted (decided on the validation subset only):
 #   the thinking-mode GRPO model, if it beats the original model by at least 3.0 points under `main`;

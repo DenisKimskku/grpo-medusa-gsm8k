@@ -40,7 +40,8 @@ def accuracy_by_cap(tok, problems, token_lists, caps):
                           for p, ids in zip(problems, token_lists)) / len(problems) for cap in caps}
 
 
-def evaluate(model, tok, problems, thinking, max_new, batch_size, temperature=None, seed=0, caps=()):
+def evaluate(model, tok, problems, thinking, max_new, batch_size, temperature=None, seed=0, caps=(), top_k=0,
+             top_p=1.0):
     """Generate one response per problem (greedy unless a temperature is given) and score it.
     Returns (result rows, extra summary fields, generation statistics)."""
     sp = special_ids(tok)
@@ -48,7 +49,8 @@ def evaluate(model, tok, problems, thinking, max_new, batch_size, temperature=No
     greedy = temperature is None
     tokens, finished, stats = fastgen.generate(model, prompts, max_new, greedy=greedy,
                                                temperature=1.0 if greedy else temperature, batch_size=batch_size,
-                                               seed=seed, stop_ids=sp.stop_ids, pad_id=sp.pad_id)
+                                               seed=seed, top_k=top_k, top_p=top_p, stop_ids=sp.stop_ids,
+                                               pad_id=sp.pad_id)
     rows = []
     for problem, ids, fin in zip(problems, tokens, finished):
         row = score_completion(problem, ids, fin, decode_completion(tok, ids), sp.think_close)
@@ -74,6 +76,8 @@ def main():
     ap.add_argument("--dtype", choices=["float32", "bfloat16"], help="override the protocol")
     ap.add_argument("--temperature", type=float, help="sample at this temperature instead of greedy decoding")
     ap.add_argument("--seed", type=int, default=0, help="sampling seed")
+    ap.add_argument("--top-k", type=int, default=0, help="with --temperature: keep the k most likely tokens (0 = off)")
+    ap.add_argument("--top-p", type=float, default=1.0, help="with --temperature: nucleus sampling (1.0 = off)")
     ap.add_argument("--limit", type=int, help="only the first N problems")
     ap.add_argument("--batch-size", type=int, help="rows per cohort (default: the protocol's batch size)")
     ap.add_argument("--vram-gib", type=float, default=7.0, help="GPU memory this process may reserve")
@@ -120,12 +124,13 @@ def main():
                                                 thinking)
 
     rows, extra, stats = evaluate(model, tok, problems, thinking, max_new, batch_size, args.temperature, args.seed,
-                                  config["cap_sensitivity"])
+                                  config["cap_sensitivity"], args.top_k, args.top_p)
     meta = dict(system=args.system or args.model, model=path, model_fingerprint=weights_fingerprint(model),
                 base_model=BASE_MODEL, base_revision=BASE_REVISION,
                 subset=subset, n=len(problems), protocol=args.protocol, overrides=overrides, thinking=thinking,
                 max_new_tokens=max_new, dtype=dtype,
-                decoding="greedy" if args.temperature is None else f"sample T={args.temperature} seed={args.seed}",
+                decoding="greedy" if args.temperature is None else (f"sample T={args.temperature} top_k={args.top_k} "
+                                                                     f"top_p={args.top_p} seed={args.seed}"),
                 batch_size=batch_size, vram_cap_gib=args.vram_gib, prompt_suffix=PROMPT_SUFFIX,
                 torch=torch.__version__, transformers=transformers.__version__, gpu=torch.cuda.get_device_name(0),
                 wall_sec=round(time.time() - t0, 1), generation_sec=round(stats["wall_sec"], 1),
