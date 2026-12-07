@@ -185,3 +185,26 @@ def test_export_merged_round_trip(base, ids):
     with torch.no_grad():
         assert torch.allclose(merged(input_ids=ids).logits, model(input_ids=ids).logits, atol=1e-5)
         assert (merged(input_ids=ids).logits - base(input_ids=ids).logits).abs().max() > 1e-2
+
+
+def test_export_average_of_checkpoints(base):
+    """Several checkpoints: the merged weight is the base weight plus the MEAN of their updates scale * B @ A."""
+    scratch = ARTIFACTS / "scratch"
+    scratch.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(dir=scratch))
+    name = "model.layers.0.self_attn.q_proj."
+    try:
+        updates = []
+        for i, seed in enumerate((1, 2)):
+            model = tuned_copy(base)
+            randomize_B(model, seed=seed)
+            state = lora_state_dict(model)
+            updates.append(2.0 * state[name + "lora_B"] @ state[name + "lora_A"])       # scale = alpha / r = 8 / 4
+            torch.save(dict(iteration=i, config=dict(lora_r=4, lora_alpha=8), lora=state), out / f"ckpt{i}.pt")
+        export_merged([out / "ckpt0.pt", out / "ckpt1.pt"], out / "merged", base_model=copy.deepcopy(base))
+        merged = load_model(str(out / "merged"), "float32", "cpu")
+    finally:
+        shutil.rmtree(out)
+    expected = base.state_dict()[name + "weight"] + (updates[0] + updates[1]) / 2
+    assert torch.allclose(merged.state_dict()[name + "weight"], expected, atol=1e-6)
+    assert (updates[0] - updates[1]).abs().max() > 1e-3                                   # the two updates differ
