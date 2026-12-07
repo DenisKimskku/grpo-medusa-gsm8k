@@ -1,0 +1,5 @@
+# Policy of the real-decoder check in the Medusa pilot (medusa/pilot_base/decode_val40.json)
+c_max: [1, 1, 1]
+max_depth: 3
+min_accept: [0.9, 0.9, 0.9]
+node_budget: 64

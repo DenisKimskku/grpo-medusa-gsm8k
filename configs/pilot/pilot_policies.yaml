@@ -1,0 +1,145 @@
+# Policies simulated in the Medusa pilot (heads trained on the ORIGINAL model): medusa/pilot_base/sweep_*_val300.json
+- c_max: &id001 [1, 1, 1]
+  max_depth: 2
+  min_accept: [0.0, 0.0, 0.0]
+  node_budget: 64
+- c_max: *id001
+  max_depth: 2
+  min_accept: [0.5, 0.5, 0.5]
+  node_budget: 64
+- c_max: *id001
+  max_depth: 2
+  min_accept: [0.8, 0.8, 0.8]
+  node_budget: 64
+- c_max: *id001
+  max_depth: 2
+  min_accept: [0.9, 0.9, 0.9]
+  node_budget: 64
+- c_max: *id001
+  max_depth: 2
+  min_accept: [0.95, 0.95, 0.95]
+  node_budget: 64
+- c_max: *id001
+  max_depth: 2
+  min_accept: [0.98, 0.98, 0.98]
+  node_budget: 64
+- c_max: *id001
+  max_depth: 2
+  min_accept: [0.99, 0.99, 0.99]
+  node_budget: 64
+- c_max: *id001
+  max_depth: 2
+  min_accept: [0.995, 0.995, 0.995]
+  node_budget: 64
+- c_max: *id001
+  max_depth: 2
+  min_accept: [0.999, 0.999, 0.999]
+  node_budget: 64
+- c_max: &id002 [1, 1, 1]
+  max_depth: 3
+  min_accept: [0.0, 0.0, 0.0]
+  node_budget: 64
+- c_max: *id002
+  max_depth: 3
+  min_accept: [0.5, 0.5, 0.5]
+  node_budget: 64
+- c_max: *id002
+  max_depth: 3
+  min_accept: [0.8, 0.8, 0.8]
+  node_budget: 64
+- c_max: *id002
+  max_depth: 3
+  min_accept: [0.9, 0.9, 0.9]
+  node_budget: 64
+- c_max: *id002
+  max_depth: 3
+  min_accept: [0.95, 0.95, 0.95]
+  node_budget: 64
+- c_max: *id002
+  max_depth: 3
+  min_accept: [0.98, 0.98, 0.98]
+  node_budget: 64
+- c_max: *id002
+  max_depth: 3
+  min_accept: [0.99, 0.99, 0.99]
+  node_budget: 64
+- c_max: *id002
+  max_depth: 3
+  min_accept: [0.995, 0.995, 0.995]
+  node_budget: 64
+- c_max: *id002
+  max_depth: 3
+  min_accept: [0.999, 0.999, 0.999]
+  node_budget: 64
+- c_max: &id003 [4, 4, 4]
+  max_depth: 3
+  min_accept: [0.0, 0.0, 0.0]
+  node_budget: 128
+- c_max: *id003
+  max_depth: 3
+  min_accept: [0.5, 0.5, 0.5]
+  node_budget: 128
+- c_max: *id003
+  max_depth: 3
+  min_accept: [0.8, 0.8, 0.8]
+  node_budget: 128
+- c_max: *id003
+  max_depth: 3
+  min_accept: [0.9, 0.9, 0.9]
+  node_budget: 128
+- c_max: *id003
+  max_depth: 3
+  min_accept: [0.95, 0.95, 0.95]
+  node_budget: 128
+- c_max: *id003
+  max_depth: 3
+  min_accept: [0.98, 0.98, 0.98]
+  node_budget: 128
+- c_max: *id003
+  max_depth: 3
+  min_accept: [0.99, 0.99, 0.99]
+  node_budget: 128
+- c_max: *id003
+  max_depth: 3
+  min_accept: [0.995, 0.995, 0.995]
+  node_budget: 128
+- c_max: *id003
+  max_depth: 3
+  min_accept: [0.999, 0.999, 0.999]
+  node_budget: 128
+- c_max: &id004 [16, 16, 16]
+  max_depth: 2
+  min_accept: [0.0, 0.0, 0.0]
+  node_budget: 512
+- c_max: *id004
+  max_depth: 2
+  min_accept: [0.5, 0.5, 0.5]
+  node_budget: 512
+- c_max: *id004
+  max_depth: 2
+  min_accept: [0.8, 0.8, 0.8]
+  node_budget: 512
+- c_max: *id004
+  max_depth: 2
+  min_accept: [0.9, 0.9, 0.9]
+  node_budget: 512
+- c_max: *id004
+  max_depth: 2
+  min_accept: [0.95, 0.95, 0.95]
+  node_budget: 512
+- c_max: *id004
+  max_depth: 2
+  min_accept: [0.98, 0.98, 0.98]
+  node_budget: 512
+- c_max: *id004
+  max_depth: 2
+  min_accept: [0.99, 0.99, 0.99]
+  node_budget: 512
+- c_max: *id004
+  max_depth: 2
+  min_accept: [0.995, 0.995, 0.995]
+  node_budget: 512
+- c_max: *id004
+  max_depth: 2
+  min_accept: [0.999, 0.999, 0.999]
+  node_budget: 512

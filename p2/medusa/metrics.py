@@ -56,6 +56,7 @@ def summarize_rounds(rounds: list, n_ar: int, t_ar: int, n_medusa: int, t_medusa
         N_Medusa_per_branch=n_branches, S_calls_per_branch=s_calls(n_ar, t_ar, n_branches, t_medusa),
         mean_nodes_per_round=sum(r["nodes"] for r in rounds) / R,
         mean_leaves_per_round=sum(r["leaves"] for r in rounds) / R,
+        # candidates at depth j per round, averaged over ALL rounds (a round that did not propose depth j adds 0)
         mean_nodes_per_depth=[sum(r["per_depth"][j - 1] for r in rounds if r["gamma"] >= j) / R for j in depths],
         rounds_by_gamma=[sum(r["gamma"] == g for r in rounds) for g in range(max_depth + 1)],
         rounds_branch_ended_early=sum(r["ended_early"] for r in rounds),

@@ -95,8 +95,8 @@ def build_cache(model, tok, problems: list, out_dir: str, *, thinking: bool, max
     block must state greedy decoding with this thinking mode and token cap and, where it records them, float32 and
     the weight fingerprint of `model`: the tokens have to be this model's own greedy outputs.
     generate: generation function with the signature of p2.common.fastgen.generate (the default).
-    The model must be float32: its greedy choices are then independent of batching, so the teacher-forced pass
-    reproduces them. Returns the meta dict."""
+    The model must be float32: the teacher-forced pass then reproduces the stored greedy choices except at rare
+    near-ties (float32 rounding depends on how rows are batched); argmax_match measures this. Returns the meta dict."""
     ids, fingerprint = special_ids(tok), weights_fingerprint(model)
     if results_file:
         run = read_results(results_file)
@@ -107,7 +107,10 @@ def build_cache(model, tok, problems: list, out_dir: str, *, thinking: bool, max
                                 f"dtype / model): it states {stated}")
         by_id = {p["id"]: p for p in problems}
         assert len(by_id) == len(problems), "result rows are matched by problem id: ids must be unique"
-        problems, tokens = [by_id[r["id"]] for r in run["results"]], [list(r["tokens"]) for r in run["results"]]
+        rows = [r for r in run["results"] if r["id"] in by_id]  # the file may hold more problems than are selected
+        missing = sorted(set(by_id) - {r["id"] for r in rows})
+        assert not missing, f"the result file lacks {len(missing)} of the selected problems, e.g. {missing[:3]}"
+        problems, tokens = [by_id[r["id"]] for r in rows], [list(r["tokens"]) for r in rows]
     os.makedirs(out_dir)                                       # fails if it exists: a cache is never overwritten
     prompts = [encode_prompt(tok, p["question"], thinking) for p in problems]
     if not results_file:

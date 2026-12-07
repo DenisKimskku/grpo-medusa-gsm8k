@@ -93,6 +93,8 @@ def main():
     max_new = args.max_new or protocol["max_new_tokens"]
     dtype = args.dtype or protocol["dtype"]
     overrides = [name for name in ("thinking", "max_new", "dtype", "temperature") if getattr(args, name) is not None]
+    if args.batch_size and args.batch_size != protocol.get("batch_size"):
+        overrides.append("batch_size")                       # float32 rounding, hence near-tie tokens, depend on it
 
     if args.indices_file:
         with open(args.indices_file) as f:

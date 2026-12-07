@@ -143,7 +143,10 @@ def grpo_token_loss(logp_new, logp_old, logp_ref, adv, clip_eps: float, beta: fl
     one rollout may not move the policy arbitrarily far. Ratios that moved the wrong way are never clipped.
     KL = exp(d) - d - 1 with d = logp_ref - logp_new (DeepSeekMath eq. 4). For a token sampled from pi_new its
     expectation is sum(pi_ref) - 1 + KL(pi_new || pi_ref) = KL(pi_new || pi_ref): an unbiased, non-negative estimate
-    that needs only the two log-probs of the sampled token.
+    that needs only the two log-probs of the sampled token. Its gradient on the sampled tokens is (1 - pi_ref/pi_new)
+    * grad log pi_new, whose expectation under pi_new is the gradient of the reverse divergence KL(pi_ref || pi_new)
+    (as in the usual GRPO implementations). Both divergences are zero exactly at pi_new = pi_ref, so the term still
+    pulls the policy back towards the reference.
 
     Inputs are [n] tensors; logp_ref is None when beta = 0. Returns the loss [n] and a detached [4, n] record:
     policy-gradient term, KL term, ratio, 1.0 where the clipped branch is the active one."""

@@ -12,7 +12,11 @@ One iteration:
     python -m p2.grpo.trainer --config configs/grpo_think.yaml [--resume]
 
 Every random choice is a function of (seed, iteration number), so a resumed run continues exactly like an
-uninterrupted one. The run directory is $P2_ARTIFACTS/runs/<name>/.
+uninterrupted one, unless a generation cohort had to be split after running out of GPU memory (the split changes
+the cohorts and with them the random draws; train_log.jsonl records oom_retries). The run directory is
+$P2_ARTIFACTS/runs/<name>/. checkpoints/best.pt follows the in-training validation, which runs in bfloat16 on the
+first eval_n validation problems; the submitted checkpoint is chosen by float32 evaluations of exported checkpoints
+under configs/eval_protocol.yaml (p2.grpo.export + p2.eval.run_eval).
 """
 import argparse
 import gzip
