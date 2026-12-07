@@ -7,14 +7,16 @@ Stage 1 checkpoint and decodes speculatively. Everything is written for one 8 GB
 
 ```
 p2/common/    shared by both stages: prompt, answer parser, data access, model loading, result files,
-              fast batched generation loop
-p2/data/      our train / medusa / validation split of the official GSM8K train split, leak checks, extra data
-p2/eval/      evaluation command (baseline, GRPO, validation and test runs)
-p2/grpo/      Stage 1: LoRA, rollouts, rewards, GRPO objective, trainer
-p2/medusa/    Stage 2: heads, head training, speculative decoder, acceptance metrics, offline simulator
-configs/      experiment settings
-splits/       split indices
-tests/        CPU unit tests (run in seconds on a tiny random model): python -m pytest -q
+              fast batched generation loop (fastgen.py)
+p2/data/      our train / medusa / validation split of the official GSM8K train split, leak check, extra data
+p2/eval/      evaluation command (baseline, GRPO, validation and test runs), paired comparison
+p2/grpo/      Stage 1: LoRA, GRPO objective, problem sampler, trainer, export of the merged model
+p2/medusa/    Stage 2: heads, hidden-state cache, head training, candidate policy, speculative decoder,
+              offline simulator, acceptance metrics
+configs/      evaluation protocol and experiment settings
+splits/       split indices (split_v1.json)
+tests/        CPU unit tests on a tiny random model: python -m pytest -q
+report/       report source and figure script
 ```
 
 ## Setup
@@ -24,11 +26,60 @@ conda create -p ./env python=3.10 pip && ./env/bin/python -m pip install -r requ
 export P2_ARTIFACTS=/path/for/checkpoints/and/logs      # default: ./artifacts
 ```
 
-Commands are run from the repository root as `python -m p2.<package>.<module> ...`.
+Every command is run from the repository root. `R=$P2_ARTIFACTS/runs` below.
 
-## Evaluation protocol (identical for every system)
+## Evaluation protocol (identical for every system; `configs/eval_protocol.yaml`)
 
 * Prompt: one user turn, `question + PROMPT_SUFFIX` (`p2/common/constants.py`), Qwen3 chat template.
-* Decoding: greedy, one response per problem; no sampling, no voting.
+* Decoding: greedy, one response per problem; no sampling, no voting. float32, fixed batch size.
 * Parser: `p2/common/answer.py`; missing or unparsable answers count as incorrect.
-* Model selection uses our validation subset only; the official test split is read by the final runs only.
+* `--protocol main`: thinking mode, at most 2,048 generated tokens. `--protocol fallback`: non-thinking, 1,024.
+* Model selection uses our validation subset only; the official test split is read by final runs only (`--final`).
+
+## Data
+
+```
+python -m p2.data.make_split      # splits/split_v1.json: train 5,153 / medusa 1,000 / val 1,200 / excluded 120
+python -m p2.data.metamath        # $P2_ARTIFACTS/data/rephrased_v1.jsonl (MetaMathQA rewordings of train / medusa problems)
+python -m p2.data.leakcheck       # fails if a training question is a near-duplicate of a validation or test question
+```
+
+## Baseline (original model)
+
+```
+python -m p2.eval.run_eval --model base --subset val --protocol main --out $R/val/base_main.json
+python -m p2.eval.run_eval --model base --subset test --final --protocol main --out $R/test/baseline.json
+```
+
+## Stage 1: GRPO
+
+```
+python -m p2.grpo.trainer --config configs/grpo_think.yaml [--resume]        # run directory: $R/<name>/
+python -m p2.grpo.export --checkpoint $R/<name>/checkpoints/iter_000100.pt --out $P2_ARTIFACTS/exports/<model>
+python -m p2.eval.run_eval --model $P2_ARTIFACTS/exports/<model> --subset val --protocol main --out $R/val/<model>.json
+python -m p2.eval.compare $R/val/base_main.json $R/val/<model>.json          # paired difference with a 95% interval
+```
+
+The trainer writes `train_log.jsonl`, `val_log.jsonl`, `rollouts/` and `checkpoints/`. The exported directory is a
+plain float32 model (LoRA merged) that loads with `AutoModelForCausalLM.from_pretrained`.
+
+## Stage 2: Medusa
+
+```
+M=$P2_ARTIFACTS/medusa/<name>; S1=$P2_ARTIFACTS/exports/<model>
+python -m p2.medusa.data  --model $S1 --subset medusa --thinking 1 --max-new 2048 --out $M/cache_medusa    # training sequences
+python -m p2.medusa.data  --model $S1 --subset val --from-results $R/val/<model>.json --out $M/cache_val   # policy selection only
+python -m p2.medusa.train --cache $M/cache_medusa --model $S1 --config configs/medusa_hydra.yaml --out $M/heads
+python -m p2.medusa.simulate --cache $M/cache_val --heads $M/heads --model $S1 --policies configs/policy_grid.yaml --out $M/sweep_val.json
+python -m p2.medusa.decode --model $S1 --heads $M/heads --policy <policy.yaml> --subset val --protocol main \
+       --out $R/val/<model>_medusa.json --ar-results $R/val/<model>.json [--shard i/n]
+```
+
+`decode` writes the result file (accuracy, rho, rho_j, tokens, target calls, S_calls, candidate counts) and the
+per-round log `<out>.rounds.jsonl.gz`.
+
+## Tests
+
+```
+python -m pytest -q        # about two minutes on a CPU; needs the cached tokenizer and datasets
+```
