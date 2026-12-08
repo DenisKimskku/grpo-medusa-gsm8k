@@ -43,6 +43,7 @@ from p2.grpo.sampler import ProblemSampler
 DEFAULTS = dict(
     name=None, seed=0, thinking=True, iterations=1000,
     lora_r=32, lora_alpha=64,                                                           # policy = base model + LoRA
+    init_lora=None,                                     # optional checkpoint whose LoRA is the start (Trainer docs)
     temperature=0.8, problems_per_iter=8, group_size=8, max_new_tokens=1536, gen_batch_size=64,           # rollouts
     reward_correct_other_format=0.8,
     adv_norm="mean", length_norm="token", clip_eps=0.2, kl_beta=0.02, updates_per_rollout=1,              # objective
@@ -103,7 +104,11 @@ def drop_rows_after(path: Path, iteration: int) -> None:
 class Trainer:
     """Policy (frozen base model + LoRA), optimizer, problem sampler and run directory.
     The keyword arguments let tests inject a tiny model, toy problems, a naive sampling loop and a synthetic reward;
-    the command line uses the defaults."""
+    the command line uses the defaults.
+    init_lora (warm start, e.g. from p2.grpo.sft): the LoRA matrices of that checkpoint replace the fresh ones before
+    iteration 1 (same lora_r and lora_alpha required); a resumed run then loads its own checkpoint over them. The KL
+    reference stays the ORIGINAL model (LoRA switched off), not the warm start: the penalty also measures how far
+    the warm start itself moved the policy."""
 
     def __init__(self, cfg: dict, *, run_dir=None, model=None, tok=None, train_problems=None, val_problems=None,
                  rephrased=None, generate_fn=None, reward_fn=None):
@@ -117,6 +122,10 @@ class Trainer:
         self.tok = tok or load_tokenizer()
         self.ids = special_ids(self.tok)
         self.params = inject_lora(model, cfg["lora_r"], cfg["lora_alpha"], cfg["seed"])
+        if cfg.get("init_lora"):
+            init = torch.load(cfg["init_lora"], map_location=model.device, weights_only=True)
+            assert init["config"]["lora_alpha"] / init["config"]["lora_r"] == cfg["lora_alpha"] / cfg["lora_r"]
+            load_lora(model, init["lora"])
         model.gradient_checkpointing_enable()   # used by the gradient pass, see objective.accumulate_gradients
         # No weight decay: the KL term already controls how far the policy moves from the original model.
         self.optimizer = torch.optim.AdamW(self.params, lr=cfg["lr"], weight_decay=0.0)
