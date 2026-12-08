@@ -1,10 +1,14 @@
 # Evaluation protocol. Fixed on 2026-12-06, before any GRPO training run existed (see the git history of this file).
+# Changed once, on 2026-12-09, before any test-split run: main cap 2,048 -> 4,096 tokens. Reason (validation only): at
+# 2,048 tokens 18% of the original model's validation responses were cut off (10% at 4,096), so the cap rather than
+# the model decided them; its validation accuracy is 73.3% at 2,048 and 77.2% at 4,096 (cap_sensitivity of one 4,096 run).
+# Original and trained models use the same cap, as before.
 # The same settings are used for the original model and for every trained model that is compared with it.
 
 main:                      # thinking-mode line (the system we intend to submit)
   thinking: true
   decoding: greedy         # one response per problem, no sampling, no voting
-  max_new_tokens: 2048     # thinking tokens included
+  max_new_tokens: 4096     # thinking tokens included
   dtype: float32
   batch_size: 20           # rows decoded together; fixed because float32 rounding depends on it (fits 8 GB)
 
@@ -18,7 +22,7 @@ fallback:                  # non-thinking line, trained with the same GRPO code
 parser: lenient            # p2/common/answer.py; strict ("#### <number>" only) accuracy is reported next to it
 
 # Reported for transparency, never used to pick the cap: accuracy when a response is cut after N generated tokens.
-# Greedy decoding makes this free: the first N tokens of a 2048-token run are the N-token run.
+# Greedy decoding makes this free: the first N tokens of a 4096-token run are the N-token run.
 cap_sensitivity: [512, 768, 1024, 1280, 1536, 2048, 3072, 4096]
 
 # Which line is submitted (decided on the validation subset only):

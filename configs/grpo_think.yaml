@@ -47,7 +47,7 @@ p_rephrased: 0.5                  # probability of asking a rephrased version of
 # validation and checkpoints
 eval_every: 50                    # iterations between validation runs (greedy, first eval_n problems of "val")
 eval_n: 300
-eval_max_new_tokens: 2048         # the cap configs/eval_protocol.yaml uses for this mode
+eval_max_new_tokens: 4096         # the cap configs/eval_protocol.yaml uses for this mode
 eval_at_start: true               # also validate the unchanged model before the first iteration
 save_every: 10                    # iterations between checkpoints; the last two are kept ...
 keep_every: 100                   # ... plus every keep_every-th

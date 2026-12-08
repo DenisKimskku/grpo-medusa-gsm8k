@@ -266,7 +266,7 @@ def test_validation_accuracy_and_best_checkpoint(base, tok, tmp_path):
     assert best["iteration"] == 2 and best["best_val"] == pytest.approx(2 / 3) == last["best_val"]
 
 
-@pytest.mark.parametrize("name,thinking,eval_cap", [("grpo_think", True, 2048), ("grpo_nothink", False, 1024)])
+@pytest.mark.parametrize("name,thinking,eval_cap", [("grpo_think", True, 4096), ("grpo_nothink", False, 1024)])
 def test_shipped_configs(name, thinking, eval_cap):
     """The shipped configs load, set every key explicitly, and validate under the evaluation protocol of their mode.
     (Hyper-parameter values are tuned on validation and deliberately not pinned here.)"""

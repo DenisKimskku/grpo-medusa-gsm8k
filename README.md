@@ -33,7 +33,7 @@ Every command is run from the repository root. `R=$P2_ARTIFACTS/runs` below.
 * Prompt: one user turn, `question + PROMPT_SUFFIX` (`p2/common/constants.py`), Qwen3 chat template.
 * Decoding: greedy, one response per problem; no sampling, no voting. float32, fixed batch size.
 * Parser: `p2/common/answer.py`; missing or unparsable answers count as incorrect.
-* `--protocol main`: thinking mode, at most 2,048 generated tokens. `--protocol fallback`: non-thinking, 1,024.
+* `--protocol main`: thinking mode, at most 4,096 generated tokens. `--protocol fallback`: non-thinking, 1,024.
 * Model selection uses our validation subset only; the official test split is read by final runs only (`--final`).
 
 ## Data
