@@ -24,6 +24,22 @@ per-call overhead around them:
    module, kwargs and mask-building overhead. LoRA wrappers around the projections are honoured through a hook
    (_projection): the step adds the low-rank update itself, unmerged, as the wrapper's forward() does.
 5. Sampling on the GPU, one host synchronisation per step (to ask whether any row finished).
+6. Time slices (optional, `quantum`). A cohort has to run until its longest row ends, so with answers of 300 to
+   8,000 tokens most steps serve one or two rows (measured: 4.4 rows per step in cohorts of 20). With a quantum the
+   cohort stops after that many steps; rows still running are put back and continued later in a cohort of rows of
+   similar length (the shortest sequences are scheduled first). Continuing costs one HF forward pass over prompt +
+   tokens so far. Cohorts then stay nearly full and the rectangle per layer is as wide as its rows need: the number
+   of rows per step is limited by cache memory (`token_budget`).
+   Measured (GRPO checkpoint, 600 validation problems, sampled, cap 8,192, quantum 256, 7 GiB): float32 cohorts of
+   20 run to the end 109,689 steps (4.7 rows per step), 1,829 s; float32 with slices 52,530 steps (10.3 rows),
+   1,562 s; bfloat16 with unmerged LoRA and slices 25,245 steps (23.3 rows), 954 s. A step with more rows on longer
+   caches costs more (30-38 ms against 17 ms) and every slice pays for its prefill, so the time shrinks less than
+   the number of steps. Greedy outputs, and sampled outputs with (7), were token-identical with and without slices
+   on 40 problems (26,000 tokens each).
+7. One random stream per prompt (optional, `row_streams`). Token t of a prompt is drawn by inverting the cumulative
+   distribution at a uniform number that depends only on (seed, prompt, t). A sampled answer is then a function of
+   the prompt, like a greedy one: it does not depend on the batch size, the other prompts or the time slices
+   (up to the rounding noise described below).
 
 Measured on an RTX 3070 with Qwen3-0.6B and thinking-mode GSM8K prompts (scripts/check_fastgen.py; GiB = peak
 allocated memory; ranges = repeated runs while other jobs used the CPU):
@@ -53,7 +69,9 @@ allocation). The same run then reserved 5.7 instead of 7.4 GiB and was 20% faste
 torch.OutOfMemoryError, is split in two and run again; suggest_batch_size() helps to avoid that.
 """
 import gc
+import hashlib
 import math
+import struct
 import time
 
 import torch
@@ -61,6 +79,8 @@ import torch.nn.functional as F
 from transformers import DynamicCache
 
 CHUNK = 32   # spare cache columns allocated at a time; every CHUNK steps the slabs are re-packed to the active rows
+PREFILL_BYTES = 2 ** 30   # bound on the attention entries (rows * heads * block * width) of one prefill forward pass
+PREFILL_MIN_BLOCK = 256   # ... but never fewer columns per pass than this
 
 
 def _projection(linear, dtype):
@@ -213,31 +233,76 @@ def _sample(logits, greedy, temperature, top_k, top_p, rng):
     return torch.multinomial(probs, 1, generator=rng).squeeze(1)
 
 
-def _run_cohort(model, decoder, prompts, rid, max_new, sample, stop, pad_id, out, n_out, finished, stats):
+def _sample_inverse(logits, temperature, top_k, top_p, u):
+    """Next token per row [B] by inverting the cumulative distribution at u [B] (float64 in [0, 1)): the same
+    distribution as _sample (temperature, then top-k, then nucleus), with the randomness supplied by the caller.
+    Tokens are ordered by decreasing probability; row b gets the first token whose cumulative mass exceeds u[b]."""
+    k = top_k if top_k > 0 else logits.shape[-1]
+    values, order = torch.topk(logits.float() / temperature, k, dim=-1)      # sorted, most likely first
+    probs = torch.softmax(values.double(), -1)                               # renormalised over the top k
+    if top_p < 1.0:                                  # keep the smallest prefix whose probability mass reaches top_p
+        probs = probs.masked_fill(probs.cumsum(-1) - probs >= top_p, 0.0)
+    cdf = probs.cumsum(-1)
+    idx = (cdf <= u[:, None] * cdf[:, -1:]).sum(-1)
+    idx = torch.minimum(idx, (probs > 0).sum(-1) - 1)                        # rounding at the upper end of the cdf
+    return order.gather(1, idx[:, None]).squeeze(1)
+
+
+def _row_uniforms(prompts, seed, max_new):
+    """[len(prompts), max_new] float64 in [0, 1): entry [i, t] decides generated token t of prompt i. Row i comes
+    from a generator seeded with a hash of (seed, token ids of prompt i): it is the same in every call that contains
+    this prompt, whatever the other prompts are."""
+    assert len({tuple(p) for p in prompts}) == len(prompts), "row_streams: equal prompts would get equal answers"
+    table = torch.empty(len(prompts), max_new, dtype=torch.float64)
+    for i, p in enumerate(prompts):
+        digest = hashlib.blake2b(struct.pack(f"<{len(p) + 1}q", seed, *p), digest_size=8).digest()
+        rng = torch.Generator().manual_seed(int.from_bytes(digest, "little") >> 1)
+        table[i] = torch.rand(max_new, generator=rng, dtype=torch.float64)
+    return table
+
+
+def _prefill(model, ids, real, pos):
+    """Forward pass of the stock HF model over the left-padded prompts -> (logits after the last column [rows, vocab],
+    the DynamicCache it filled). Only the last position goes through the output layer. Wide inputs (resumed rows:
+    prompt + tokens so far) are fed in blocks of columns, each attending to the cache of the blocks before it: the
+    same computation, with attention matrices of rows * heads * block * width entries instead of width squared."""
+    rows, width = ids.shape
+    cfg = model.config
+    block = max(PREFILL_MIN_BLOCK, PREFILL_BYTES // (rows * cfg.num_attention_heads * width * model.dtype.itemsize))
+    cache = DynamicCache(config=cfg)
+    for a in range(0, width, block):
+        b = min(width, a + block)
+        hidden = model.model(input_ids=ids[:, a:b], attention_mask=real[:, :b].long(), position_ids=pos[:, a:b],
+                             past_key_values=cache, use_cache=True).last_hidden_state
+    return model.lm_head(hidden[:, -1]), cache
+
+
+def _run_cohort(model, decoder, prompts, rid, max_new, draw, stop, pad_id, out, n_out, finished, stats,
+                n_gen0=None, quantum=None):
     """Generate for one cohort. rid[r] is the index of row r in the caller's prompt list; results are written to
-    out[rid] (tokens), n_out[rid] (how many) and finished[rid] (stop token seen)."""
+    out[rid] (tokens), n_out[rid] (how many) and finished[rid] (stop token seen).
+    Resumed rows: n_gen0[r] tokens of row r exist already and are the tail of prompts[r]. With `quantum` the cohort
+    stops after that many tokens per row; rows still running then keep finished = False and n_out < max_new."""
     dev = model.device
     nb, width = len(prompts), max(len(p) for p in prompts)
+    n_gen = torch.tensor(n_gen0 if n_gen0 is not None else [0] * nb, dtype=torch.long, device=dev)
+    steps = max_new - int(n_gen.min())                           # tokens the row with the fewest so far may still get
+    steps = steps if quantum is None else min(steps, quantum)
     ids = torch.full((nb, width), pad_id, dtype=torch.long)
     for r, p in enumerate(prompts):
         ids[r, width - len(p):] = torch.tensor(p)                # left padding: the last column is a real token
     start = torch.tensor([width - len(p) for p in prompts], device=dev)          # first real column of each row
-    cols = torch.arange(width + max_new, device=dev)
-    real = cols >= start[:, None]                                # [nb, width + max_new]
+    cols = torch.arange(width + steps, device=dev)
+    real = cols >= start[:, None]                                # [nb, width + steps]
     mask = torch.zeros(real.shape, device=dev).masked_fill_(~real, float("-inf"))[:, None, None, :]
     # Prefill with the stock HF model. Positions count real tokens only, as generate() derives them from the mask.
-    # Only the last position goes through the output layer: logits [nb, vocab].
-    cache = DynamicCache(config=model.config)
-    logits = model.lm_head(model.model(input_ids=ids.to(dev), attention_mask=real[:, :width].long(),
-                                       position_ids=(cols[:width] - start[:, None]).clamp(min=0),
-                                       past_key_values=cache, use_cache=True).last_hidden_state[:, -1])
+    logits, cache = _prefill(model, ids.to(dev), real[:, :width], (cols[:width] - start[:, None]).clamp(min=0))
     if decoder is not None:
         cache = SlabCache(cache, CHUNK)
     rid = torch.tensor(rid, device=dev)
-    n_gen = torch.zeros(nb, dtype=torch.long, device=dev)
     cur = width                                                  # cache column of the token sampled next
-    while True:
-        tok = sample(logits)
+    for step in range(steps):
+        tok = draw(logits, rid, n_gen)                           # n_gen: index of the token each row gets now
         out[rid, n_gen] = tok
         n_gen += 1
         hit_stop = (tok[:, None] == stop).any(1)
@@ -258,6 +323,9 @@ def _run_cohort(model, decoder, prompts, rid, max_new, sample, stop, pad_id, out
                 cache.move_rows(dst, src, cur, nb)
             else:
                 cache.batch_select_indices(idx)
+        if step == steps - 1:                                    # the quantum is used up: the rest is resumed later
+            n_out[rid] = n_gen
+            return
         if decoder is not None:
             if cur == cache.cap:
                 cache.grow(cur)
@@ -292,7 +360,7 @@ def suggest_batch_size(model, max_new, prompt_len, free_bytes, thinking=True):
 
 @torch.inference_mode()
 def generate(model, prompts, max_new, *, greedy=False, temperature=1.0, top_k=0, top_p=1.0, batch_size=64, seed=0,
-             stop_ids, pad_id, lean=True):
+             stop_ids, pad_id, lean=True, row_streams=False, quantum=None, token_budget=None, on_complete=None):
     """Generate one completion per prompt.
 
     prompts: list of token-id lists (chat-templated). Returns (tokens, finished, stats):
@@ -311,6 +379,15 @@ def generate(model, prompts, max_new, *, greedy=False, temperature=1.0, top_k=0,
     Out of memory: the cohort is split in two and both halves start again from their prompts. Every row is redone,
     also the ones that had finished, so sampled outputs are not biased towards short completions. In greedy mode the
     halves give exactly what a run with these smaller cohorts gives.
+
+    row_streams=True (sampling only, prompts must be distinct): one random stream per prompt, see the module
+    docstring (7). The answer to a prompt then does not depend on batch_size, quantum or the other prompts, except
+    where rounding moves a cumulative probability across the uniform number (as rare as a flipped greedy near-tie).
+    quantum=N: time slices, see the module docstring (6). Cohorts hold at most batch_size rows and, if token_budget
+    is given, at most token_budget cache columns: rows * (longest prompt + tokens so far + quantum). A cohort that
+    runs out of memory is split and its slice repeated from where its rows were.
+    on_complete: called after every cohort with {prompt index: generated ids} of the prompts whose answer became
+    final in it (each prompt exactly once), so that a long run can report progress.
     """
     assert max_new >= 1 and (greedy or temperature > 0) and all(len(p) > 0 for p in prompts)
     dev, n = model.device, len(prompts)
@@ -320,34 +397,70 @@ def generate(model, prompts, max_new, *, greedy=False, temperature=1.0, top_k=0,
     stop = torch.tensor(list(stop_ids), dtype=torch.long, device=dev)
     rng = torch.Generator(device=dev).manual_seed(seed)
     decoder = LeanDecoder(model) if lean else None
+    assert quantum is None or quantum >= 1
+    if row_streams and not greedy:
+        uniform = _row_uniforms(prompts, seed, max_new).to(dev)
 
-    def sample(logits):
-        return _sample(logits, greedy, temperature, top_k, top_p, rng)
+        def draw(logits, rid, n_gen):
+            return _sample_inverse(logits, temperature, top_k, top_p, uniform[rid, n_gen])
+    else:
+        def draw(logits, rid, n_gen):
+            return _sample(logits, greedy, temperature, top_k, top_p, rng)
 
     stats = dict(steps=0, row_steps=0, oom_retries=0, cohorts=[])
-    # ceil(n / batch_size) cohorts of nearly equal size: as many cohorts (hence steps) as full ones plus a small
-    # remainder would need, but fewer rows, i.e. less memory, in each.
-    size = math.ceil(n / math.ceil(n / batch_size)) if n else 1
-    todo = [list(range(i, min(n, i + size))) for i in range(0, n, size)][::-1]                 # stack of cohorts
+    count = [0] * n                                              # tokens generated so far per prompt
+    if quantum is None:
+        # ceil(n / batch_size) cohorts of nearly equal size: as many cohorts (hence steps) as full ones plus a small
+        # remainder would need, but fewer rows, i.e. less memory, in each.
+        size = math.ceil(n / math.ceil(n / batch_size)) if n else 1
+        todo, waiting = [list(range(i, min(n, i + size))) for i in range(0, n, size)][::-1], []    # stack of cohorts
+    else:
+        todo, waiting = [], list(range(n))                       # cohorts are formed from the waiting rows as we go
     t0 = time.time()
-    while todo:
-        rows = todo.pop()
+    while todo or waiting:
+        if todo:
+            rows = todo.pop()
+        else:
+            # The shortest sequences first: rows of one cohort have similar widths, so little of the rectangle is
+            # padding, and it takes as many of them as fit into the token budget.
+            waiting.sort(key=lambda i: (len(prompts[i]) + count[i], i))
+            k = 1
+            while k < min(len(waiting), batch_size) and (token_budget is None or (k + 1) * (
+                    len(prompts[waiting[k]]) + count[waiting[k]] + quantum) <= token_budget):
+                k += 1
+            rows, waiting = waiting[:k], waiting[k:]
+        index = torch.tensor(rows, device=dev)
+        before = [count[i] for i in rows]
+        cohort = [prompts[i] for i in rows]
+        if any(before):                                          # resumed rows: prompt + the tokens they have so far
+            cohort = [p + done[:c] for p, done, c in zip(cohort, out[index].tolist(), before)]
         t1, s1 = time.time(), stats["steps"]
         try:
-            _run_cohort(model, decoder, [prompts[i] for i in rows], rows, max_new, sample, stop, pad_id,
-                        out, n_out, finished, stats)
+            _run_cohort(model, decoder, cohort, rows, max_new, draw, stop, pad_id, out, n_out, finished, stats,
+                        before, quantum)
             oom = False
         except torch.OutOfMemoryError:
             oom = True
         if oom:   # handled outside the except block: there the traceback would still hold the cohort's tensors
             if len(rows) == 1:
                 raise RuntimeError("fastgen: a single row does not fit in GPU memory")
+            del cohort
             gc.collect()
             torch.cuda.empty_cache()
+            n_out[index], finished[index] = torch.tensor(before, device=dev), False     # forget the failed slice
             todo += [rows[len(rows) // 2:], rows[:len(rows) // 2]]
             stats["oom_retries"] += 1
-        else:
-            stats["cohorts"].append(dict(rows=len(rows), steps=stats["steps"] - s1, sec=round(time.time() - t1, 2)))
+            continue
+        stats["cohorts"].append(dict(rows=len(rows), steps=stats["steps"] - s1, sec=round(time.time() - t1, 2)))
+        final = []
+        for i, c, stopped in zip(rows, n_out[index].tolist(), finished[index].tolist()):
+            count[i] = c
+            if quantum is not None and not stopped and c < max_new:
+                waiting.append(i)                                # resumed in a later slice
+            else:
+                final.append(i)
+        if on_complete is not None and final:
+            on_complete({i: ids[:count[i]] for i, ids in zip(final, out[torch.tensor(final, device=dev)].tolist())})
     lengths, tokens = n_out.tolist(), out.tolist()               # .tolist() also waits for the GPU to finish
     tokens = [tokens[i][:lengths[i]] for i in range(n)]
     wall = time.time() - t0

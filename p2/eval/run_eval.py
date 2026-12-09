@@ -10,6 +10,15 @@ its meta block ("overrides") and is not a protocol run. The official test split 
 Reproducibility: with the same batch size a greedy run gives the same tokens again. Another batch size changes
 float32 logits by ~1e-4 (rounding) and can flip a token where the two best logits are that close, so the batch size
 is part of the protocol (configs/eval_protocol.yaml) and is recorded in the meta block.
+Sampled runs (--temperature) use one random stream per problem (p2.common.fastgen, row_streams): the answer to a
+problem depends on the seed and the problem, not on the batch, on --limit or on --quantum.
+
+Faster runs for validation work (not protocol runs, marked in "overrides"):
+  --quantum N       time slices: cohorts stay full instead of waiting for their longest answer (see fastgen).
+  --lora CKPT       the original model with a GRPO checkpoint's LoRA update applied unmerged, which is the policy the
+                    GRPO sampler used; with --dtype bfloat16 this halves the memory per cached token, so twice as
+                    many answers are decoded together. (A merged float32 export must not be cast to bfloat16: the
+                    update is rounded away, see p2/grpo/lora.py.)
 """
 import argparse
 import json
@@ -40,8 +49,32 @@ def accuracy_by_cap(tok, problems, token_lists, caps):
                           for p, ids in zip(problems, token_lists)) / len(problems) for cap in caps}
 
 
+class Progress:
+    """fastgen.generate's on_complete callback: at most one line per `every` seconds on stderr while a run is going.
+    The accuracy is over the answers that are final so far. With --quantum these are the shortest answers, which are
+    right more often than the rest, so the figure starts high and falls towards the result."""
+
+    def __init__(self, tok, problems, every=60.0):
+        self.tok, self.problems, self.every = tok, problems, every
+        self.n = self.correct = self.tokens = 0
+        self.t0 = self.last = time.time()
+
+    def __call__(self, done):
+        for i, ids in done.items():
+            self.n += 1
+            self.tokens += len(ids)
+            self.correct += is_correct(extract_answer(decode_completion(self.tok, ids)).value,
+                                       self.problems[i]["gold"])
+        now = time.time()
+        if now - self.last >= self.every or self.n == len(self.problems):
+            self.last = now
+            print(f"[progress] {self.n}/{len(self.problems)} answers final after {now - self.t0:.0f} s: "
+                  f"{self.correct} correct ({100 * self.correct / self.n:.1f}% of them), "
+                  f"mean {self.tokens / self.n:.0f} tokens", file=sys.stderr, flush=True)
+
+
 def evaluate(model, tok, problems, thinking, max_new, batch_size, temperature=None, seed=0, caps=(), top_k=0,
-             top_p=1.0):
+             top_p=1.0, quantum=None, token_budget=None):
     """Generate one response per problem (greedy unless a temperature is given) and score it.
     Returns (result rows, extra summary fields, generation statistics)."""
     sp = special_ids(tok)
@@ -50,7 +83,8 @@ def evaluate(model, tok, problems, thinking, max_new, batch_size, temperature=No
     tokens, finished, stats = fastgen.generate(model, prompts, max_new, greedy=greedy,
                                                temperature=1.0 if greedy else temperature, batch_size=batch_size,
                                                seed=seed, top_k=top_k, top_p=top_p, stop_ids=sp.stop_ids,
-                                               pad_id=sp.pad_id)
+                                               pad_id=sp.pad_id, row_streams=not greedy, quantum=quantum,
+                                               token_budget=token_budget, on_complete=Progress(tok, problems))
     rows = []
     for problem, ids, fin in zip(problems, tokens, finished):
         row = score_completion(problem, ids, fin, decode_completion(tok, ids), sp.think_close)
@@ -80,6 +114,8 @@ def main():
     ap.add_argument("--top-p", type=float, default=1.0, help="with --temperature: nucleus sampling (1.0 = off)")
     ap.add_argument("--limit", type=int, help="only the first N problems")
     ap.add_argument("--batch-size", type=int, help="rows per cohort (default: the protocol's batch size)")
+    ap.add_argument("--quantum", type=int, help="time slices of this many tokens (default: cohorts run to the end)")
+    ap.add_argument("--lora", help="GRPO checkpoint (.pt): apply its LoRA update, unmerged, to --model base")
     ap.add_argument("--vram-gib", type=float, default=7.0, help="GPU memory this process may reserve")
     ap.add_argument("--system", help="label stored in the result file (default: the model name)")
     ap.add_argument("--out", required=True, help="result file (.json)")
@@ -88,6 +124,8 @@ def main():
         ap.error("give exactly one of --subset and --indices-file")
     if args.subset == "test" and not args.final:
         ap.error("--subset test reads the official test split: final runs only, add --final")
+    if args.lora and args.model != "base":
+        ap.error("--lora applies a checkpoint to the original model: use --model base")
     t0 = time.time()
 
     with open(REPO_ROOT / "configs" / "eval_protocol.yaml") as f:
@@ -96,7 +134,8 @@ def main():
     thinking = protocol["thinking"] if args.thinking is None else bool(args.thinking)
     max_new = args.max_new or protocol["max_new_tokens"]
     dtype = args.dtype or protocol["dtype"]
-    overrides = [name for name in ("thinking", "max_new", "dtype", "temperature") if getattr(args, name) is not None]
+    overrides = [name for name in ("thinking", "max_new", "dtype", "temperature", "quantum", "lora")
+                 if getattr(args, name) is not None]
     if args.batch_size and args.batch_size != protocol.get("batch_size"):
         overrides.append("batch_size")                       # float32 rounding, hence near-tie tokens, depend on it
 
@@ -112,25 +151,40 @@ def main():
     path = BASE_MODEL if args.model == "base" else args.model
     tok = load_tokenizer()                                   # always the base tokenizer: same prompts for all systems
     model = load_model(path, dtype)
+    if args.lora:
+        from p2.grpo.lora import inject_lora, load_lora
+        ckpt = torch.load(args.lora, map_location="cpu", weights_only=True)
+        inject_lora(model, ckpt["config"]["lora_r"], ckpt["config"]["lora_alpha"])
+        load_lora(model, ckpt["lora"])
     # Cap this process: a cohort that is too big then fails at the cap (fastgen splits it) instead of filling the card.
     cap = args.vram_gib * 2 ** 30
     torch.cuda.set_per_process_memory_fraction(min(1.0, cap / torch.cuda.get_device_properties(0).total_memory))
     # The protocol fixes the batch size (it is part of the numerics, see the module docstring). Runs that override
     # thinking / max_new / dtype fall back to what fits.
     batch_size = args.batch_size or (None if overrides else protocol.get("batch_size"))
+    token_budget = None
+    if args.quantum:
+        # Time slices: the cache may hold this many token columns (80% of the free memory, as suggest_batch_size
+        # budgets it); the batch size is only an upper bound on the rows of a cohort.
+        cfg = model.config
+        token_bytes = 2 * cfg.num_hidden_layers * cfg.num_key_value_heads * cfg.head_dim * model.dtype.itemsize
+        token_budget = int(0.8 * (cap - torch.cuda.memory_reserved()) / token_bytes)
+        batch_size = batch_size or 64
     if batch_size is None:
         longest_prompt = max(len(encode_prompt(tok, p["question"], thinking)) for p in problems)
         batch_size = fastgen.suggest_batch_size(model, max_new, longest_prompt, cap - torch.cuda.memory_reserved(),
                                                 thinking)
 
     rows, extra, stats = evaluate(model, tok, problems, thinking, max_new, batch_size, args.temperature, args.seed,
-                                  config["cap_sensitivity"], args.top_k, args.top_p)
+                                  config["cap_sensitivity"], args.top_k, args.top_p, args.quantum, token_budget)
     meta = dict(system=args.system or args.model, model=path, model_fingerprint=weights_fingerprint(model),
                 base_model=BASE_MODEL, base_revision=BASE_REVISION,
                 subset=subset, n=len(problems), protocol=args.protocol, overrides=overrides, thinking=thinking,
                 max_new_tokens=max_new, dtype=dtype,
                 decoding="greedy" if args.temperature is None else (f"sample T={args.temperature} top_k={args.top_k} "
                                                                      f"top_p={args.top_p} seed={args.seed}"),
+                random_streams=None if args.temperature is None else "per problem",
+                lora_checkpoint=args.lora, quantum=args.quantum, token_budget=token_budget,
                 batch_size=batch_size, vram_cap_gib=args.vram_gib, prompt_suffix=PROMPT_SUFFIX,
                 torch=torch.__version__, transformers=transformers.__version__, gpu=torch.cuda.get_device_name(0),
                 wall_sec=round(time.time() - t0, 1), generation_sec=round(stats["wall_sec"], 1),

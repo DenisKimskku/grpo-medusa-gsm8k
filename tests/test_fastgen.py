@@ -289,3 +289,117 @@ def test_suggest_batch_size(model):
     assert fastgen.suggest_batch_size(model, 2048, 100, free * 512 * (100 + 300), thinking=False) == 10
     assert fastgen.suggest_batch_size(model, 50, 100, free * 512 * (100 + 50)) == 10         # short run: every token
     assert fastgen.suggest_batch_size(model, 2048, 100, 1) == 1
+
+
+@pytest.mark.parametrize("quantum,batch_size,token_budget", [(1, 8, None), (5, 8, None), (7, 3, None),
+                                                              (5, 8, 120), (MAX_NEW + 5, 8, None)])
+def test_time_slices_give_the_same_greedy_tokens(model, prompts, stop, pad_id, reference, quantum, batch_size,
+                                                 token_budget):
+    """Rows that are stopped after `quantum` tokens and continued later (from an HF forward pass over prompt + tokens
+    so far, in another cohort) end with the tokens of an uninterrupted run."""
+    tokens, finished, stats = run(model, prompts, stop, pad_id, quantum=quantum, batch_size=batch_size,
+                                  token_budget=token_budget)
+    assert tokens == reference and finished == [row[-1] in stop for row in reference]
+    if quantum <= 7:
+        assert len(stats["cohorts"]) > len(prompts) / batch_size             # rows really were resumed
+    if token_budget:                                 # rows * (width + quantum) <= budget in every cohort of 2+ rows
+        sizes = [c["rows"] for c in stats["cohorts"]]
+        assert max(sizes) <= token_budget // (min(map(len, prompts)) + quantum) and 1 < max(sizes) < len(prompts)
+
+
+def test_time_slices_keep_cohorts_full(model, prompts, stop, pad_id, reference):
+    """The point of the slices: fewer decode steps for the same tokens than cohorts that wait for their longest row."""
+    whole = run(model, prompts, stop, pad_id, batch_size=4)[2]
+    sliced = run(model, prompts, stop, pad_id, batch_size=4, quantum=4)[2]
+    assert sliced["n_tokens"] == whole["n_tokens"] == sum(map(len, reference))
+    assert sliced["mean_rows"] > whole["mean_rows"]
+
+
+def test_wide_prefill_in_blocks_is_the_same_computation(monkeypatch, model, prompts, stop, pad_id, reference):
+    """Resumed rows are prefilled in column blocks when they are wide; forced here with a tiny bound and block size."""
+    real_prefill, widths = fastgen._prefill, []
+
+    def prefill(model_, ids, real, pos):
+        widths.append(ids.shape[1])
+        return real_prefill(model_, ids, real, pos)
+
+    monkeypatch.setattr(fastgen, "PREFILL_BYTES", 1)
+    monkeypatch.setattr(fastgen, "PREFILL_MIN_BLOCK", 7)
+    monkeypatch.setattr(fastgen, "_prefill", prefill)
+    tokens, _, _ = run(model, prompts, stop, pad_id, quantum=9)
+    assert tokens == reference and max(widths) > 3 * 7                       # several blocks per forward pass
+
+
+def sampled(model, prompts, stop, pad_id, **kw):
+    kw = {"greedy": False, "temperature": 0.05, "top_k": 20, "top_p": 0.95, "row_streams": True, "seed": 7, **kw}
+    return run(model, prompts, stop, pad_id, **kw)[0]
+
+
+def test_row_streams_make_sampling_independent_of_batching(model, prompts, stop, pad_id, reference):
+    """With one random stream per prompt a sampled answer depends on (seed, prompt) only: not on the batch size, the
+    time slices, or which other prompts are in the call."""
+    a = sampled(model, prompts, stop, pad_id)
+    assert a != reference and len({tuple(row) for row in a}) == len(a)       # sampled, and rows differ
+    assert sampled(model, prompts, stop, pad_id, batch_size=1) == a
+    assert sampled(model, prompts, stop, pad_id, batch_size=3, quantum=5) == a
+    assert sampled(model, prompts[2:5], stop, pad_id) == a[2:5]
+    assert sampled(model, prompts[::-1], stop, pad_id, quantum=2, token_budget=150) == a[::-1]
+    assert sampled(model, prompts, stop, pad_id, seed=8) != a
+    with pytest.raises(AssertionError, match="equal prompts"):
+        sampled(model, [prompts[0], prompts[0]], stop, pad_id)
+
+
+def test_inverse_sampling_follows_the_truncated_distribution():
+    """_sample_inverse with evenly spaced uniform numbers returns every token as often as its probability after
+    temperature, top-k and nucleus truncation says (HF's order), to within one draw."""
+    logits = torch.tensor([2.0, 0.5, 1.5, -1.0, 1.0, 0.0])
+    n = 10000
+    u = (torch.arange(n, dtype=torch.float64) + 0.5) / n
+    for temperature, top_k, top_p in [(1.0, 0, 1.0), (0.6, 4, 1.0), (0.6, 0, 0.8), (0.6, 4, 0.8), (0.7, 1, 0.5)]:
+        draws = fastgen._sample_inverse(logits.repeat(n, 1), temperature, top_k, top_p, u)
+        probs = torch.softmax(logits.double() / temperature, -1)
+        order = probs.argsort(descending=True)
+        if top_k:
+            probs[order[top_k:]] = 0
+            probs /= probs.sum()
+        if top_p < 1:
+            sorted_probs = probs[order]
+            probs[order[sorted_probs.cumsum(0) - sorted_probs >= top_p]] = 0
+            probs /= probs.sum()
+        counts = torch.bincount(draws, minlength=len(logits)).double()
+        assert (counts - n * probs).abs().max() <= 1.0, (temperature, top_k, top_p, counts, n * probs)
+        assert draws[0] == order[0] and (counts[probs == 0] == 0).all()      # u near 0 gives the most likely token
+
+
+def test_out_of_memory_in_a_time_slice_repeats_that_slice(monkeypatch, model, prompts, stop, pad_id, reference):
+    """A simulated torch.OutOfMemoryError in a later slice: the cohort is split, the slice starts again from the
+    tokens its rows had before it, and the result is unchanged."""
+    real_step, calls = fastgen.LeanDecoder.step, {"n": 0}
+
+    def step(self, *args):
+        calls["n"] += 1
+        if calls["n"] == 12:
+            raise torch.OutOfMemoryError("simulated")
+        return real_step(self, *args)
+
+    monkeypatch.setattr(fastgen.LeanDecoder, "step", step)
+    tokens, finished, stats = run(model, prompts, stop, pad_id, quantum=5)
+    assert tokens == reference and finished == [row[-1] in stop for row in reference]
+    assert stats["oom_retries"] == 1
+    assert sampled(model, prompts, stop, pad_id, quantum=5) == sampled(model, prompts, stop, pad_id)
+
+
+@pytest.mark.parametrize("kw", [dict(batch_size=3), dict(batch_size=3, quantum=5), dict(batch_size=8, quantum=7,
+                                                                                         token_budget=400)])
+def test_on_complete_reports_every_prompt_once_with_its_final_tokens(model, prompts, stop, pad_id, reference, kw):
+    seen, calls = {}, []
+
+    def on_complete(done):
+        assert done and not set(done) & set(seen)                # never empty, never a prompt twice
+        seen.update(done)
+        calls.append(len(done))
+
+    tokens, _, _ = run(model, prompts, stop, pad_id, greedy=True, on_complete=on_complete, **kw)
+    assert tokens == reference
+    assert [seen[i] for i in range(len(prompts))] == tokens
+    assert len(calls) > 1                                        # reported while the run is going, not only at the end
