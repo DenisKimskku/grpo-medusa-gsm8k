@@ -67,7 +67,7 @@ def test_sampling_is_without_replacement_and_reproducible():
     assert same[0] != [p["pos"] for p in sampler.sample(5, np.random.default_rng([3, 8]))]
     pick = sampler.sample(1, np.random.default_rng(0))[0]
     assert pick == dict(pos=pick["pos"], index=100 + pick["pos"], variant=-1, question=f"question {pick['pos']}",
-                        gold=float(pick["pos"]))
+                        gold=float(pick["pos"]), pool="original")
     with pytest.raises(ValueError):
         sampler.sample(21, np.random.default_rng(0))                    # more problems than exist
 
@@ -134,3 +134,27 @@ def test_state_dict_round_trip():
     for other_problems in (toy_problems(5), toy_problems(6)[::-1]):    # a different problem list, or another order
         with pytest.raises(AssertionError):
             ProblemSampler(other_problems, group_size=8).load_state_dict(state)
+
+
+def test_backward_questions():
+    rephrased = {"100": [dict(question="alt A", gold=0.0)]}
+    backward = {"100": [dict(question="back A", gold=7.0), dict(question="back B", gold="8")]}      # problem 0 only
+    always = ProblemSampler(toy_problems(2), group_size=8, rephrased=rephrased, p_rephrased=0.0, backward=backward,
+                            p_backward=1.0)
+    for seed in range(20):
+        by_pos = {p["pos"]: p for p in always.sample(2, np.random.default_rng(seed))}
+        assert by_pos[0]["pool"] == "backward" and by_pos[0]["question"] in ("back A", "back B")
+        assert by_pos[0]["gold"] == (7.0 if by_pos[0]["question"] == "back A" else 8.0)
+        assert by_pos[1]["pool"] == "original" and by_pos[1]["variant"] == -1                 # it has no variants
+    mixed = ProblemSampler(toy_problems(1), group_size=8, rephrased=rephrased, p_rephrased=0.3, backward=backward,
+                           p_backward=0.4)
+    pools = [mixed.sample(1, np.random.default_rng(seed))[0]["pool"] for seed in range(2000)]
+    for pool, share in (("backward", 0.4), ("rephrased", 0.3), ("original", 0.3)):
+        assert abs(pools.count(pool) / 2000 - share) < 0.04
+    # without a backward pool the picks are those of the earlier sampler (same random draws)
+    old = ProblemSampler(toy_problems(1), group_size=8, rephrased=rephrased, p_rephrased=0.5)
+    new = ProblemSampler(toy_problems(1), group_size=8, rephrased=rephrased, p_rephrased=0.5, backward=backward)
+    for seed in range(50):
+        a, b = (s.sample(1, np.random.default_rng(seed))[0] for s in (old, new))
+        assert a == b and a["pool"] in ("original", "rephrased")
+

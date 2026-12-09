@@ -53,6 +53,7 @@ DEFAULTS = dict(
     lr=3e-6, warmup_iters=20, grad_clip=1.0,                                            # optimizer
     sampler="mixed", sampler_prior=[0.25, 0.25], sampler_decay=0.9, sampler_floor=0.05, sampler_init=None,
     p_rephrased=0.5,                                                                    # problem sampler
+    p_backward=0.0,                                     # probability of a backward question (p2.data.metamath)
     eval_every=50, eval_n=300, eval_max_new_tokens=2048, eval_at_start=False,           # validation
     save_every=10, keep_every=100,                                                      # checkpoints
 )
@@ -113,7 +114,7 @@ class Trainer:
     the warm start itself moved the policy."""
 
     def __init__(self, cfg: dict, *, run_dir=None, model=None, tok=None, train_problems=None, val_problems=None,
-                 rephrased=None, generate_fn=None, reward_fn=None):
+                 rephrased=None, backward=None, generate_fn=None, reward_fn=None):
         self.cfg = cfg
         self.run_dir = Path(run_dir or ARTIFACTS / "runs" / cfg["name"])
         self.ckpt_dir = self.run_dir / "checkpoints"
@@ -134,9 +135,13 @@ class Trainer:
         self.val_problems = val_problems if val_problems is not None else get_problems("val", cfg["eval_n"])
         if rephrased is None and cfg["p_rephrased"] > 0:
             rephrased = load_rephrasings()
+        if backward is None and cfg["p_backward"] > 0:
+            from p2.data.metamath import load_backward
+            backward = load_backward("train")
         self.sampler = ProblemSampler(train_problems if train_problems is not None else get_problems("train"),
                                       cfg["group_size"], cfg["sampler"], cfg["sampler_prior"], cfg["sampler_decay"],
-                                      cfg["sampler_floor"], rephrased, cfg["p_rephrased"])
+                                      cfg["sampler_floor"], rephrased, cfg["p_rephrased"], backward,
+                                      cfg["p_backward"])
         if cfg["sampler_init"]:
             self.sampler.load_outcomes(cfg["sampler_init"])
         if generate_fn is None:
@@ -232,8 +237,10 @@ class Trainer:
         scored = [self.reward_fn(tokens[k], finished[k], picks[k // G]["gold"]) for k in range(len(tokens))]
         rewards = torch.tensor([reward for reward, _ in scored], dtype=torch.float64).view(len(picks), G)
         adv, mixed = group_advantages(rewards, cfg["adv_norm"])
+        backward = torch.tensor([pick.get("pool") == "backward" for pick in picks])
         for g, pick in enumerate(picks):
-            self.sampler.update(pick["pos"], G, int((rewards[g] > 0).sum()))
+            if not backward[g]:                 # the statistics of a problem describe its forward question
+                self.sampler.update(pick["pos"], G, int((rewards[g] > 0).sum()))
         kept = [(prompts[k // G], tokens[k], float(adv[k // G, k % G])) for k in range(len(tokens)) if mixed[k // G]]
 
         t1 = time.time()
@@ -247,11 +254,16 @@ class Trainer:
         with gzip.open(self.run_dir / "rollouts" / f"iter_{it:06d}.jsonl.gz", "wt") as f:
             for k, (reward, _) in enumerate(scored):
                 pick = picks[k // G]
-                f.write(json.dumps(dict(problem=pick["index"], variant=pick["variant"], tokens=tokens[k],
+                f.write(json.dumps(dict(problem=pick["index"], variant=pick["variant"],
+                                        pool=pick.get("pool", "original"), tokens=tokens[k],
                                         finished=bool(finished[k]), reward=reward)) + "\n")
+        solved = (rewards > 0).float().mean(dim=1)          # per group
         return dict(
             iteration=it, n_groups=len(picks), n_mixed_groups=int(mixed.sum()), mean_reward=float(rewards.mean()),
             frac_correct=float((rewards > 0).float().mean()),
+            n_backward_groups=int(backward.sum()),          # groups that asked a backward question, and the solve
+            frac_correct_forward=float(solved[~backward].mean()) if (~backward).any() else None,       # rates of
+            frac_correct_backward=float(solved[backward].mean()) if backward.any() else None,   # the two kinds
             frac_strict_format=sum(bool(strict) for _, strict in scored) / len(scored),
             frac_finished=sum(bool(f) for f in finished) / len(finished), mean_len=n_generated / len(tokens),
             **stats, lr=lr, tokens_generated=n_generated, tokens_trained=sum(len(gen) for _, gen, _ in kept),

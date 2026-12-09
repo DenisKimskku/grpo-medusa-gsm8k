@@ -162,13 +162,14 @@ def test_run_directory_contents(base, tok, target, tmp_path):
     rows = read_jsonl(run / "train_log.jsonl")
     assert [row["iteration"] for row in rows] == [1, 2, 3, 4, 5]
     assert set(rows[0]) == {"iteration", "n_groups", "n_mixed_groups", "mean_reward", "frac_correct",
+                                "n_backward_groups", "frac_correct_forward", "frac_correct_backward",
                             "frac_strict_format", "frac_finished", "mean_len", *STAT_KEYS, "lr", "tokens_generated",
                             "tokens_trained", "sec_rollout", "sec_update", "oom_retries", "gpu_peak_rollout_gib",
                             "gpu_peak_update_gib"}
     assert [row["lr"] for row in rows] == pytest.approx([1e-3, 2e-3, 3e-3, 4e-3, 4e-3])     # linear warm-up, constant
     for row in rows:
         samples = rollouts(run, row["iteration"])
-        assert len(samples) == 16 and set(samples[0]) == {"problem", "variant", "tokens", "finished", "reward"}
+        assert len(samples) == 16 and set(samples[0]) == {"problem", "variant", "pool", "tokens", "finished", "reward"}
         assert all(len({s["problem"] for s in samples[g:g + 8]}) == 1 for g in (0, 8))      # 8 rollouts per problem
         assert samples[0]["problem"] != samples[8]["problem"] and all(s["variant"] == -1 for s in samples)
         assert row["n_groups"] == 2 and row["tokens_generated"] == sum(len(s["tokens"]) for s in samples) == 32
