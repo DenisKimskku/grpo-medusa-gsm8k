@@ -168,3 +168,31 @@ def test_bfloat16_sampler_applies_a_small_update_unmerged(tok, tmp_path):
     print(f"sampled P(a): {freq_lora:.3f} with LoRA, {freq_base:.3f} with LoRA switched off")
     assert freq_lora > 0.5 and abs(freq_lora - p_lora) < abs(freq_lora - p_merged)      # the LoRA policy, unmerged
     assert freq_base < 0.35                                                             # and the original without it
+
+
+def test_rollouts_in_time_slices(tok, tmp_path):
+    """gen_quantum / gen_token_budget reach the sampler: the same greedy tokens as whole cohorts, in more cohorts,
+    and an iteration trains on rollouts generated that way."""
+    base = make_tiny_model(seed=0)
+    prompts = [encode_prompt(tok, q, False) for q in QUESTIONS]
+    whole = make_trainer(base, tok, tmp_path / "whole", generate_fn=None, gen_batch_size=len(prompts))
+    sliced = make_trainer(base, tok, tmp_path / "sliced", generate_fn=None, gen_batch_size=len(prompts),
+                          gen_quantum=3, gen_token_budget=2 * (max(map(len, prompts)) + 12))
+    reference = whole.generate(prompts, 12, greedy=True, seed=0)
+    assert len(whole.gen_stats["cohorts"]) == 1
+    assert sliced.generate(prompts, 12, greedy=True, seed=0) == reference
+    assert len(sliced.gen_stats["cohorts"]) > 4                     # 3 tokens at a time, two rows at most
+    sliced.fit()
+    rows = read_jsonl(tmp_path / "sliced" / "train_log.jsonl")
+    assert len(rows) == sliced.cfg["iterations"] and all(r["tokens_generated"] > 0 for r in rows)
+
+
+def test_truncated_rollouts(tok, tmp_path):
+    """top_k reaches the sampler: with top_k = 1 a sampled rollout is the greedy completion."""
+    base = make_tiny_model(seed=0)
+    prompts = [encode_prompt(tok, q, False) for q in QUESTIONS]
+    trainer = make_trainer(base, tok, tmp_path, generate_fn=None, gen_batch_size=len(prompts), top_k=1)
+    assert trainer.generate(prompts, 6, greedy=False, seed=3) == trainer.generate(prompts, 6, greedy=True, seed=0)
+    trainer.cfg["top_k"] = 0
+    assert trainer.generate(prompts, 6, greedy=False, seed=3) != trainer.generate(prompts, 6, greedy=True, seed=0)
+

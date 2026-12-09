@@ -45,6 +45,8 @@ DEFAULTS = dict(
     lora_r=32, lora_alpha=64,                                                           # policy = base model + LoRA
     init_lora=None,                                     # optional checkpoint whose LoRA is the start (Trainer docs)
     temperature=0.8, problems_per_iter=8, group_size=8, max_new_tokens=1536, gen_batch_size=64,           # rollouts
+    top_k=0, top_p=1.0,                                 # truncated sampling for rollouts (Trainer.generate), off
+    gen_quantum=None, gen_token_budget=None,            # rollouts in time slices (Trainer.generate), None = off
     reward_correct_other_format=0.8,
     adv_norm="mean", length_norm="token", clip_eps=0.2, kl_beta=0.02, updates_per_rollout=1,              # objective
     max_tokens_per_microbatch=12000, logprob_chunk=1024,                                # memory use of the update
@@ -145,13 +147,27 @@ class Trainer:
 
     def generate(self, prompts: list, max_new: int, greedy: bool, seed: int) -> tuple:
         """Complete each prompt (list of token ids) -> (generated ids including the stop token, finished flags).
-        Sampling uses the plain temperature-tau distribution (no top-k / top-p): the policy that the loss optimises.
-        The generation statistics of the call are kept in self.gen_stats (e.g. out-of-memory retries)."""
+        By default sampling uses the plain temperature-tau distribution, the policy that the loss differentiates.
+        top_k / top_p (sampled calls only) truncate it to the k most likely tokens / the nucleus, as the evaluation
+        with sampling does; the loss still uses log softmax(logits / tau) of the sampled token. That differs from
+        the log-probability under the truncated distribution by log(kept probability mass), which is treated as
+        a constant: an approximation (the mass is >= top_p), in exchange for rollouts drawn the way the model is
+        evaluated and without the long derailed completions that the untruncated tail produces at 8,192 tokens.
+        The generation statistics of the call are kept in self.gen_stats (e.g. out-of-memory retries).
+        gen_quantum = N: rows are generated N tokens at a time and rows still running are resumed together
+        (p2.common.fastgen, time slices), with at most gen_token_budget cached token columns per cohort. With a
+        large max_new_tokens a few very long completions otherwise fill the GPU memory, and the whole cohort is
+        split and generated again (measured at 8,192 tokens: 717 s for such an iteration against 123 s)."""
         cfg = self.cfg
+        extra = {} if cfg["gen_quantum"] is None else dict(quantum=cfg["gen_quantum"],
+                                                           token_budget=cfg["gen_token_budget"])
+        if not greedy and (cfg["top_k"] > 0 or cfg["top_p"] < 1.0):
+            extra.update(top_k=cfg["top_k"], top_p=cfg["top_p"])
         with torch.no_grad():
             tokens, finished, self.gen_stats = self.generate_fn(
                 self.model, prompts, max_new, greedy=greedy, temperature=cfg["temperature"],
-                batch_size=cfg["gen_batch_size"], seed=seed, stop_ids=self.ids.stop_ids, pad_id=self.ids.pad_id)
+                batch_size=cfg["gen_batch_size"], seed=seed, stop_ids=self.ids.stop_ids, pad_id=self.ids.pad_id,
+                **extra)
         return tokens, finished
 
     def update(self, sequences: list, n_rollouts: int, n_rollout_tokens: int) -> list:
