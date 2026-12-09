@@ -385,7 +385,8 @@ def generate(model, prompts, max_new, *, greedy=False, temperature=1.0, top_k=0,
     where rounding moves a cumulative probability across the uniform number (as rare as a flipped greedy near-tie).
     quantum=N: time slices, see the module docstring (6). Cohorts hold at most batch_size rows and, if token_budget
     is given, at most token_budget cache columns: rows * (longest prompt + tokens so far + quantum). A cohort that
-    runs out of memory is split and its slice repeated from where its rows were.
+    runs out of memory is split and its slice repeated from where its rows were. A cohort that holds every row
+    still running gets a longer slice (as long as the budget allows): there is nobody to make room for.
     on_complete: called after every cohort with {prompt index: generated ids} of the prompts whose answer became
     final in it (each prompt exactly once), so that a long run can report progress.
     """
@@ -417,7 +418,9 @@ def generate(model, prompts, max_new, *, greedy=False, temperature=1.0, top_k=0,
     else:
         todo, waiting = [], list(range(n))                       # cohorts are formed from the waiting rows as we go
     t0 = time.time()
+    stretch = True                                               # see below; switched off after an OOM
     while todo or waiting:
+        slice_len = quantum
         if todo:
             rows = todo.pop()
         else:
@@ -429,6 +432,11 @@ def generate(model, prompts, max_new, *, greedy=False, temperature=1.0, top_k=0,
                     len(prompts[waiting[k]]) + count[waiting[k]] + quantum) <= token_budget):
                 k += 1
             rows, waiting = waiting[:k], waiting[k:]
+            if not waiting and stretch:
+                # Nobody is waiting for a place in a cohort, so stopping after `quantum` steps would only cost a
+                # prefill: the slice gets as long as the memory allows (the last, longest rows run to their end).
+                widest = len(prompts[rows[-1]]) + count[rows[-1]]
+                slice_len = max_new if token_budget is None else max(quantum, token_budget // k - widest)
         index = torch.tensor(rows, device=dev)
         before = [count[i] for i in rows]
         cohort = [prompts[i] for i in rows]
@@ -437,7 +445,7 @@ def generate(model, prompts, max_new, *, greedy=False, temperature=1.0, top_k=0,
         t1, s1 = time.time(), stats["steps"]
         try:
             _run_cohort(model, decoder, cohort, rows, max_new, draw, stop, pad_id, out, n_out, finished, stats,
-                        before, quantum)
+                        before, slice_len)
             oom = False
         except torch.OutOfMemoryError:
             oom = True
@@ -450,6 +458,7 @@ def generate(model, prompts, max_new, *, greedy=False, temperature=1.0, top_k=0,
             n_out[index], finished[index] = torch.tensor(before, device=dev), False     # forget the failed slice
             todo += [rows[len(rows) // 2:], rows[:len(rows) // 2]]
             stats["oom_retries"] += 1
+            stretch = False                                      # the budget was too optimistic: plain slices only
             continue
         stats["cohorts"].append(dict(rows=len(rows), steps=stats["steps"] - s1, sec=round(time.time() - t1, 2)))
         final = []

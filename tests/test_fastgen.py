@@ -291,7 +291,7 @@ def test_suggest_batch_size(model):
     assert fastgen.suggest_batch_size(model, 2048, 100, 1) == 1
 
 
-@pytest.mark.parametrize("quantum,batch_size,token_budget", [(1, 8, None), (5, 8, None), (7, 3, None),
+@pytest.mark.parametrize("quantum,batch_size,token_budget", [(1, 5, None), (5, 6, None), (7, 3, None),
                                                               (5, 8, 120), (MAX_NEW + 5, 8, None)])
 def test_time_slices_give_the_same_greedy_tokens(model, prompts, stop, pad_id, reference, quantum, batch_size,
                                                  token_budget):
@@ -313,6 +313,19 @@ def test_time_slices_keep_cohorts_full(model, prompts, stop, pad_id, reference):
     sliced = run(model, prompts, stop, pad_id, batch_size=4, quantum=4)[2]
     assert sliced["n_tokens"] == whole["n_tokens"] == sum(map(len, reference))
     assert sliced["mean_rows"] > whole["mean_rows"]
+
+
+def test_last_cohort_is_not_sliced(model, prompts, stop, pad_id, reference):
+    """A cohort that holds every row still running has nobody to make room for: it runs on instead of stopping
+    after `quantum` tokens (to the end without a token budget, as far as the budget allows with one)."""
+    tokens, _, stats = run(model, prompts, stop, pad_id, quantum=3)          # all 8 rows fit into the first cohort
+    assert tokens == reference and [c["rows"] for c in stats["cohorts"]] == [len(prompts)]
+    widest = max(map(len, prompts))
+    tokens, _, stats = run(model, prompts, stop, pad_id, quantum=3, token_budget=len(prompts) * (widest + 10))
+    assert tokens == reference
+    # a slice of 10 tokens, not 3: the prefill gives the first token and 9 decode steps the others
+    assert stats["cohorts"][0] == dict(rows=len(prompts), steps=9, sec=stats["cohorts"][0]["sec"])
+    assert 1 < len(stats["cohorts"]) < MAX_NEW // 3
 
 
 def test_wide_prefill_in_blocks_is_the_same_computation(monkeypatch, model, prompts, stop, pad_id, reference):
