@@ -3,18 +3,21 @@
     python -m p2.eval.run_eval --model base --subset val --protocol main --out $P2_ARTIFACTS/runs/val/base_main.json
     python -m p2.eval.run_eval --model <checkpoint dir> --subset val --protocol fallback --out ...
 
---protocol takes thinking / max_new_tokens / dtype from configs/eval_protocol.yaml (greedy decoding, one response per
-problem). --thinking, --max-new, --dtype and --temperature exist for experiments; a run that uses them is marked in
+--protocol takes thinking / max_new_tokens / dtype and the decoding rule from configs/eval_protocol.yaml: greedy
+(main, fallback) or sampled with a seed (sampled: --seed, default the protocol's first seed); always one response per
+problem. --thinking, --max-new, --dtype and --temperature exist for experiments; a run that uses them is marked in
 its meta block ("overrides") and is not a protocol run. The official test split additionally needs --final.
 
 Reproducibility: with the same batch size a greedy run gives the same tokens again. Another batch size changes
 float32 logits by ~1e-4 (rounding) and can flip a token where the two best logits are that close, so the batch size
 is part of the protocol (configs/eval_protocol.yaml) and is recorded in the meta block.
-Sampled runs (--temperature) use one random stream per problem (p2.common.fastgen, row_streams): the answer to a
-problem depends on the seed and the problem, not on the batch, on --limit or on --quantum.
+Sampled runs use one random stream per problem (p2.common.fastgen, row_streams): the answer to a problem depends on
+the seed and the problem, not on the batch, on --limit or on --quantum (up to float32 rounding, as for greedy runs: a
+token can change where the random number falls right at the boundary between two tokens).
 
 Faster runs for validation work (not protocol runs, marked in "overrides"):
-  --quantum N       time slices: cohorts stay full instead of waiting for their longest answer (see fastgen).
+  --quantum N       time slices: cohorts stay full instead of waiting for their longest answer (see fastgen). The
+                    sampled protocol itself runs in time slices (its `quantum`); there this is no override.
   --lora CKPT       the original model with a GRPO checkpoint's LoRA update applied unmerged, which is the policy the
                     GRPO sampler used; with --dtype bfloat16 this halves the memory per cached token, so twice as
                     many answers are decoded together. (A merged float32 export must not be cast to bfloat16: the
@@ -99,18 +102,34 @@ def evaluate(model, tok, problems, thinking, max_new, batch_size, temperature=No
     return rows, extra, stats
 
 
-def main():
+def run_settings(args, protocol: dict):
+    """(thinking, max_new, dtype, decoding rule, quantum, overrides) of a run: the protocol line, changed by the
+    command-line options. `overrides` names the options that make the run differ from the line; a seed never does
+    (a sampled line is run once per seed)."""
+    thinking = protocol["thinking"] if args.thinking is None else bool(args.thinking)
+    max_new = args.max_new or protocol["max_new_tokens"]
+    dtype = args.dtype or protocol["dtype"]
+    rule = rule_from_args(args, protocol)                    # the protocol's rule unless --temperature is given
+    quantum = args.quantum or protocol.get("quantum")
+    overrides = [name for name in ("thinking", "max_new", "dtype", "temperature", "lora")
+                 if getattr(args, name) is not None] + ["quantum"] * (quantum != protocol.get("quantum"))
+    if args.batch_size and args.batch_size != protocol.get("batch_size"):
+        overrides.append("batch_size")                       # float32 rounding, hence near-tie tokens, depend on it
+    return thinking, max_new, dtype, rule, quantum, overrides
+
+
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True, help='"base" (original Qwen3-0.6B) or a checkpoint directory')
     ap.add_argument("--subset", choices=["val", "train", "medusa", "test"], help="subset of official train, or test")
     ap.add_argument("--indices-file", help='json {"indices": [...]}: these official-train problems instead of --subset')
     ap.add_argument("--final", action="store_true", help="required with --subset test (final runs only)")
-    ap.add_argument("--protocol", choices=["main", "fallback"], required=True)
+    ap.add_argument("--protocol", choices=["main", "sampled", "fallback"], required=True)
     ap.add_argument("--thinking", type=int, choices=[0, 1], help="override the protocol")
     ap.add_argument("--max-new", type=int, help="override the protocol")
     ap.add_argument("--dtype", choices=["float32", "bfloat16"], help="override the protocol")
-    ap.add_argument("--temperature", type=float, help="sample at this temperature instead of greedy decoding")
-    ap.add_argument("--seed", type=int, default=0, help="sampling seed")
+    ap.add_argument("--temperature", type=float, help="sample at this temperature instead of the protocol's rule")
+    ap.add_argument("--seed", type=int, help="sampling seed (default: the first seed of a sampled protocol, else 0)")
     ap.add_argument("--top-k", type=int, default=0, help="with --temperature: keep the k most likely tokens (0 = off)")
     ap.add_argument("--top-p", type=float, default=1.0, help="with --temperature: nucleus sampling (1.0 = off)")
     ap.add_argument("--limit", type=int, help="only the first N problems")
@@ -120,6 +139,11 @@ def main():
     ap.add_argument("--vram-gib", type=float, default=7.0, help="GPU memory this process may reserve")
     ap.add_argument("--system", help="label stored in the result file (default: the model name)")
     ap.add_argument("--out", required=True, help="result file (.json)")
+    return ap
+
+
+def main():
+    ap = build_parser()
     args = ap.parse_args()
     if (args.subset is None) == (args.indices_file is None):
         ap.error("give exactly one of --subset and --indices-file")
@@ -132,13 +156,7 @@ def main():
     with open(REPO_ROOT / "configs" / "eval_protocol.yaml") as f:
         config = yaml.safe_load(f)
     protocol = config[args.protocol]
-    thinking = protocol["thinking"] if args.thinking is None else bool(args.thinking)
-    max_new = args.max_new or protocol["max_new_tokens"]
-    dtype = args.dtype or protocol["dtype"]
-    overrides = [name for name in ("thinking", "max_new", "dtype", "temperature", "quantum", "lora")
-                 if getattr(args, name) is not None]
-    if args.batch_size and args.batch_size != protocol.get("batch_size"):
-        overrides.append("batch_size")                       # float32 rounding, hence near-tie tokens, depend on it
+    thinking, max_new, dtype, rule, quantum, overrides = run_settings(args, protocol)
 
     if args.indices_file:
         with open(args.indices_file) as f:
@@ -164,7 +182,7 @@ def main():
     # thinking / max_new / dtype fall back to what fits.
     batch_size = args.batch_size or (None if overrides else protocol.get("batch_size"))
     token_budget = None
-    if args.quantum:
+    if quantum:
         # Time slices: the cache may hold this many token columns (80% of the free memory, as suggest_batch_size
         # budgets it); the batch size is only an upper bound on the rows of a cohort.
         cfg = model.config
@@ -176,19 +194,20 @@ def main():
         batch_size = fastgen.suggest_batch_size(model, max_new, longest_prompt, cap - torch.cuda.memory_reserved(),
                                                 thinking)
 
-    rows, extra, stats = evaluate(model, tok, problems, thinking, max_new, batch_size, args.temperature, args.seed,
-                                  config["cap_sensitivity"], args.top_k, args.top_p, args.quantum, token_budget)
+    rows, extra, stats = evaluate(model, tok, problems, thinking, max_new, batch_size, rule.temperature, rule.seed,
+                                  config["cap_sensitivity"], rule.top_k, rule.top_p, quantum, token_budget)
     meta = dict(system=args.system or args.model, model=path, model_fingerprint=weights_fingerprint(model),
                 base_model=BASE_MODEL, base_revision=BASE_REVISION,
                 subset=subset, n=len(problems), protocol=args.protocol, overrides=overrides, thinking=thinking,
                 max_new_tokens=max_new, dtype=dtype,
-                decoding=rule_from_args(args).describe(),     # "greedy" or "sample T=.. top_k=.. top_p=.. seed=.."
-                random_streams=None if args.temperature is None else "per problem",
-                lora_checkpoint=args.lora, quantum=args.quantum, token_budget=token_budget,
+                decoding=rule.describe(),                    # "greedy" or "sample T=.. top_k=.. top_p=.. seed=.."
+                random_streams=None if rule.greedy else "per problem",
+                lora_checkpoint=args.lora, quantum=quantum, token_budget=token_budget,
                 batch_size=batch_size, vram_cap_gib=args.vram_gib, prompt_suffix=PROMPT_SUFFIX,
                 torch=torch.__version__, transformers=transformers.__version__, gpu=torch.cuda.get_device_name(0),
                 wall_sec=round(time.time() - t0, 1), generation_sec=round(stats["wall_sec"], 1),
-                tokens_per_sec=round(stats["tok_per_s"], 1), peak_mem_gib=round(stats["peak_mem_gib"], 2),
+                tokens_per_sec=round(stats["tok_per_s"], 1),
+                peak_mem_gib=stats["peak_mem_gib"] and round(stats["peak_mem_gib"], 2),      # None without a GPU
                 decode_steps=stats["steps"], mean_rows_per_step=round(stats["mean_rows"], 1),
                 oom_retries=stats["oom_retries"], argv=sys.argv[1:])
     summary = write_results(args.out, meta, rows, extra)

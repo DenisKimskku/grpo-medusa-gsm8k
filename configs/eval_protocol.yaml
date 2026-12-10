@@ -3,6 +3,8 @@
 # 2,048 tokens 18% of the original model's validation responses were cut off (10% at 4,096), so the cap rather than
 # the model decided them; its validation accuracy is 73.3% at 2,048 and 77.2% at 4,096 (cap_sensitivity of one 4,096 run).
 # Original and trained models use the same cap, as before.
+# Added on 2026-12-10: the `sampled` line. At that time the only test-split run was the original model under `main`;
+# no test-split run under `sampled` existed, and its settings and seeds were written here before any was made.
 # The same settings are used for the original model and for every trained model that is compared with it.
 
 main:                      # thinking-mode line (the system we intend to submit)
@@ -11,6 +13,17 @@ main:                      # thinking-mode line (the system we intend to submit)
   max_new_tokens: 4096     # thinking tokens included
   dtype: float32
   batch_size: 20           # rows decoded together; fixed because float32 rounding depends on it (fits 8 GB)
+
+sampled:                   # thinking-mode line with sampled decoding: the sampling settings of the Qwen3 model card
+  thinking: true
+  decoding: sample         # one response per problem, no voting; token t of a problem is drawn with a random number
+  temperature: 0.6         #   fixed by (seed, prompt, t), so a run is a function of the model, the seed and the problem
+  top_k: 20
+  top_p: 0.95
+  seeds: [17, 18, 19]      # one run per seed (--seed); accuracy is reported per seed and as their mean
+  max_new_tokens: 8192     # thinking tokens included
+  dtype: float32
+  quantum: 256             # generated in time slices of 256 tokens, which lets 8,192-token answers fit 8 GB
 
 fallback:                  # non-thinking line, trained with the same GRPO code
   thinking: false
@@ -22,10 +35,12 @@ fallback:                  # non-thinking line, trained with the same GRPO code
 parser: lenient            # p2/common/answer.py; strict ("#### <number>" only) accuracy is reported next to it
 
 # Reported for transparency, never used to pick the cap: accuracy when a response is cut after N generated tokens.
-# Greedy decoding makes this free: the first N tokens of a 4096-token run are the N-token run.
-cap_sensitivity: [512, 768, 1024, 1280, 1536, 2048, 3072, 4096]
+# This is free: the first N tokens of a run are the N-token run (greedy decoding; sampled decoding too, because the
+# random number of token t does not depend on the cap). Caps above a run's own cap are skipped.
+cap_sensitivity: [512, 768, 1024, 1280, 1536, 2048, 3072, 4096, 6144, 8192]
 
-# Which line is submitted (decided on the validation subset only):
-#   the thinking-mode GRPO model, if it beats the original model by at least 3.0 points under `main`;
-#   otherwise the non-thinking GRPO model, compared with the original model under `fallback`.
+# Which line is submitted (decided on the validation subset only; amended on 2026-12-10 for the `sampled` line):
+#   the thinking-mode GRPO model, if it beats the original model by at least 3.0 points under `main` or under
+#   `sampled` (original and trained model always under the same line; of the two, the line with the higher validation
+#   accuracy of the trained model); otherwise the non-thinking GRPO model, compared under `fallback`.
 submission_rule_min_gain_points: 3.0

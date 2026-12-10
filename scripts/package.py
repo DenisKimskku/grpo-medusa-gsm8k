@@ -13,6 +13,10 @@ All checks run before anything is written. Into --out (ID = --id):
   ID-project2-outputs.zip  baseline.json, stage1.json, stage2.json: the given result files, renamed, after checks (rows
                            with id / answer / correct / n_tokens, the 1,319 test problems once, Stage 2 metrics, one
                            protocol, stage1 and stage2 from the weights of --grpo-model, heads and policy of stage2).
+                           Sampled protocol: give one result file per seed to --baseline / --stage1 (and to --stage2
+                           for the seeds decoded with the heads), in the same seed order. Each json then holds the
+                           first seed's run as usual (meta, summary, results), the other runs under "other_seeds",
+                           and in its summary "seeds", "accuracy_by_seed" and "mean_accuracy".
   ID-project2-report.pdf   copy of --report (4-8 pages; report/report.tex must declare 11pt).
   ID-project2-submit.zip   the three files above at its top level, for iCampus.
   ID-project2-ckpt.zip     for Google Drive: grpo/model/ (the merged float32 model directory), grpo/adapter/ (LoRA
@@ -39,8 +43,10 @@ from safetensors.torch import save_file  # noqa: E402
 from p2.common.constants import ARTIFACTS, BASE_MODEL, BASE_REVISION, PROMPT_SUFFIX  # noqa: E402
 from p2.common.modelio import load_model, weights_fingerprint  # noqa: E402
 from p2.medusa.heads import load_heads  # noqa: E402
+from p2.common.rule import DecodingRule, protocol_rule  # noqa: E402
 from p2.medusa.policy import PolicyConfig  # noqa: E402
 
+FILES = ("baseline", "stage1", "stage2")
 TEST_IDS = {f"gsm8k-test-{i:04d}" for i in range(1319)}
 STAGE2_FIELDS = ("rho", "rho_j", "S_calls", "N_AR", "T_AR", "N_Medusa", "T_Medusa")
 CODE_PARTS = ("README.md", "requirements.txt", "splits/split_v1.json", "configs/", "p2/", "tests/")
@@ -86,11 +92,11 @@ for name in [n for n in lora if n.endswith(".lora_A")]:
     weights[module + "weight"] += (cfg["scale"] * lora[module + "lora_B"]) @ lora[name]
 ```
 
-Evaluation (greedy, protocol `{protocol}` of `configs/eval_protocol.yaml`) and speculative decoding with the heads:
+Evaluation ({decoding_note}) and speculative decoding with the heads:
 
-    python -m p2.eval.run_eval --model $C/grpo/model --subset test --final --protocol {protocol} --out stage1.json
+    python -m p2.eval.run_eval --model $C/grpo/model --subset test --final --protocol {protocol}{seed_option} --out stage1.json
     python -m p2.medusa.decode --model $C/grpo/model --heads $C/medusa --policy $C/medusa/policy.yaml \\
-           --subset test --final --protocol {protocol} --out stage2.json --ar-results stage1.json
+           --subset test --final --protocol {protocol}{seed_option} --out stage2.json --ar-results stage1.json
 
 `p2.medusa.decode` refuses heads whose `train_metrics.json` names another backbone than `--model`. Fingerprints
 (`p2.common.modelio.weights_fingerprint`: SHA-256 over every parameter's name, shape and bytes): `grpo/model`
@@ -112,44 +118,103 @@ def need(ok, message, final_only=False):
 
 
 def check_outputs(args):
-    res = {}
-    for k in ("baseline", "stage1", "stage2"):
-        with open(getattr(args, k)) as f:
-            res[k] = r = json.load(f)
-        need(isinstance(r, dict) and {"meta", "summary", "results"} <= set(r) and r["results"], f"{k}: no results")
-        ids = [row.get("id") for row in r["results"]]
-        lacking = [row.get("id") for row in r["results"] if not {"id", "answer", "correct", "n_tokens"} <= set(row)]
-        need(not lacking, f"{k}: {len(lacking)} rows lack id / answer / correct / n_tokens, e.g. {lacking[:3]}")
-        need(len(set(ids)) == len(ids) == r["summary"].get("n"), f"{k}: repeated ids or summary n != number of rows")
-        need(set(ids) == TEST_IDS, f"{k}: {len(ids)} problems, not the 1,319 test problems gsm8k-test-0000..1318", True)
-    meta = {k: r["meta"] for k, r in res.items()}
-    b, s1, s2 = (res[k]["summary"] for k in res)
-    need(all(k in s2 for k in STAGE2_FIELDS), f"stage2 summary lacks {[k for k in STAGE2_FIELDS if k not in s2]}")
-    for key in ("thinking", "max_new_tokens", "dtype", "decoding", "prompt_suffix"):   # p2.medusa.decode does not
-        values = {k: m[key] for k, m in meta.items() if key in m}                         # record the prompt suffix
-        need(len({json.dumps(v) for v in values.values()}) == 1 and (len(values) == 3 or key == "prompt_suffix"),
-             f"protocol setting {key!r} differs or is missing: {values}")
-    need(meta["baseline"].get("prompt_suffix") == meta["stage1"].get("prompt_suffix") == PROMPT_SUFFIX,
-         "the prompt suffix of baseline / stage1 is not PROMPT_SUFFIX of p2/common/constants.py")
-    need(not meta["baseline"].get("overrides") and not meta["stage1"].get("overrides"), "a run overrode the protocol")
-    need((meta["baseline"].get("model"), meta["baseline"].get("base_revision")) == (BASE_MODEL, BASE_REVISION),
+    """Checks the result files and returns {kind: [run, ...]}: one run per seed in the order given (one run under a
+    greedy protocol), each the content of a result file."""
+    runs = {}
+    for k in FILES:
+        runs[k] = []
+        for path in getattr(args, k):
+            with open(path) as f:
+                r = json.load(f)
+            name = f"{k} ({Path(path).name})"
+            need(isinstance(r, dict) and {"meta", "summary", "results"} <= set(r) and r["results"], f"{name}: no results")
+            ids = [row.get("id") for row in r["results"]]
+            lacking = [row.get("id") for row in r["results"] if not {"id", "answer", "correct", "n_tokens"} <= set(row)]
+            need(not lacking, f"{name}: {len(lacking)} rows lack id / answer / correct / n_tokens, e.g. {lacking[:3]}")
+            need(len(set(ids)) == len(ids) == r["summary"].get("n"), f"{name}: repeated ids or summary n != rows")
+            need(set(ids) == TEST_IDS, f"{name}: {len(ids)} problems, not the 1,319 test problems", True)
+            runs[k].append(r)
+    meta = {k: [r["meta"] for r in rs] for k, rs in runs.items()}
+    everyone = [m for ms in meta.values() for m in ms]
+    for s2 in runs["stage2"]:
+        need(all(k in s2["summary"] for k in STAGE2_FIELDS),
+             f"stage2 summary lacks {[k for k in STAGE2_FIELDS if k not in s2['summary']]}")
+    for key in ("thinking", "max_new_tokens", "dtype", "protocol", "prompt_suffix"):  # p2.medusa.decode does not
+        values = {json.dumps(m[key]) for m in everyone if key in m}                    # record the prompt suffix
+        need(len(values) == 1 and (key == "prompt_suffix" or all(key in m for m in everyone)),
+             f"protocol setting {key!r} differs between the result files or is missing: {sorted(values)}")
+    # The decoding rule, seed included, run by run: baseline and stage1 cover the same seeds in the same order, the
+    # stage2 runs are the heads on the first of them.
+    rules = {k: [m.get("decoding") for m in ms] for k, ms in meta.items()}
+    need(rules["baseline"] == rules["stage1"] and None not in rules["stage1"],
+         f"baseline and stage1 were not decoded under the same rules, run by run: {rules}")
+    need(len(set(rules["stage1"])) == len(rules["stage1"]), f"a decoding rule (seed) is given twice: {rules['stage1']}")
+    need(rules["stage2"] == rules["stage1"][:len(rules["stage2"])],
+         f"the stage2 runs must use the first rules (seeds) of stage1, in order: {rules}")
+    seeds = [DecodingRule.parse(text).seed for text in rules["stage1"]]
+    with open(REPO / "configs" / "eval_protocol.yaml") as f:
+        line = yaml.safe_load(f).get(everyone[0]["protocol"], {})
+    if line.get("decoding", "greedy") == "greedy":
+        need(rules["stage1"] == ["greedy"], f"a greedy protocol has one run, decoded greedily: {rules['stage1']}")
+    else:
+        expected = [protocol_rule(line, seed).describe() for seed in line["seeds"]]
+        need(rules["stage1"] == expected, f"the protocol's runs are {expected}, given: {rules['stage1']}", True)
+        need(set(rules["stage1"]) <= {protocol_rule(line, seed).describe() for seed in seeds},
+             f"runs that do not follow the protocol's sampling rule: {rules['stage1']}")
+    for k in ("baseline", "stage1"):
+        need(all(m.get("prompt_suffix") == PROMPT_SUFFIX for m in meta[k]),
+             f"the prompt suffix of {k} is not PROMPT_SUFFIX of p2/common/constants.py")
+        need(not any(m.get("overrides") for m in meta[k]), f"a {k} run overrode the protocol")
+    need(all((m.get("model"), m.get("base_revision")) == (BASE_MODEL, BASE_REVISION) for m in meta["baseline"]),
          "baseline.json is not a run of the original model at BASE_REVISION")
-    fps = {k: m.get("model_fingerprint") for k, m in meta.items()}
-    need(fps["stage1"] and fps["stage1"] == fps["stage2"], f"stage1 and stage2 come from different weights: {fps}")
+    fps = {k: sorted({str(m.get("model_fingerprint")) for m in ms}) for k, ms in meta.items()}
+    need(len(fps["baseline"]) == 1, f"the baseline runs come from different weights: {fps['baseline']}")
+    need(len(fps["stage1"]) == 1 and fps["stage1"] == fps["stage2"] and fps["stage1"] != ["None"],
+         f"stage1 and stage2 come from different weights: {fps}")
     need(fps["stage1"] != fps["baseline"], "stage1.json was produced by the original model's weights", True)
-    subsets = {m.get("subset") for m in meta.values()}
+    for key in ("heads_fingerprint", "policy"):
+        need(len({json.dumps(m.get(key), sort_keys=True) for m in meta["stage2"]}) == 1,
+             f"the stage2 runs differ in {key}")
+    subsets = {m.get("subset") for m in everyone}
     need(len(subsets) == 1, f"the files cover different subsets: {subsets}")
     need(subsets == {"test"}, f"subset {subsets}, not the official test split", True)
-    need({r["id"] for r in res["stage2"]["results"]} <= {r["id"] for r in res["stage1"]["results"]},
-         "stage2 holds problems that stage1 lacks")
-    print(f"\n{'system':<16}{'n':>6}{'accuracy %':>12}{'rho %':>9}{'mean tokens':>13}{'S_calls':>9}")
-    for name, s, rho, calls in (("Original model", b, "-", "-"), ("GRPO (AR)", s1, "-", "1.00"),
-                                ("GRPO + Medusa", s2, f"{100 * s2['rho']:.2f}", f"{s2['S_calls']:.3f}")):
-        print(f"{name:<16}{s['n']:>6}{100 * s['accuracy']:>12.2f}{rho:>9}{s['mean_tokens']:>13.1f}{calls:>9}")
-    gain, change = 100 * (s1["accuracy"] - b["accuracy"]), 100 * (s2["accuracy"] - s1["accuracy"])
-    print(f"rho_j {[round(x, 4) for x in s2['rho_j']]}; gates: Stage 1 gain {gain:+.2f} points (> 0), "
-          f"Stage 2 accuracy change {change:+.2f} points (>= -3), S_calls {s2['S_calls']:.3f} (> 1)\n")
-    return meta
+    for s1, s2 in zip(runs["stage1"], runs["stage2"]):
+        need({r["id"] for r in s2["results"]} <= {r["id"] for r in s1["results"]}, "stage2 holds problems stage1 lacks")
+
+    many = len(seeds) > 1
+    print(f"\n{'system':<16}{'seed':>6}{'n':>6}{'accuracy %':>12}{'rho %':>9}{'mean tokens':>13}{'S_calls':>9}")
+    for name, k in (("Original model", "baseline"), ("GRPO (AR)", "stage1"), ("GRPO + Medusa", "stage2")):
+        for seed, r in zip(seeds, runs[k]):
+            x = r["summary"]
+            rho, calls = (f"{100 * x['rho']:.2f}", f"{x['S_calls']:.3f}") if k == "stage2" else ("-", "-")
+            print(f"{name:<16}{seed if many else '-':>6}{x['n']:>6}{100 * x['accuracy']:>12.2f}{rho:>9}"
+                  f"{x['mean_tokens']:>13.1f}{calls:>9}")
+        if many and len(runs[k]) > 1:
+            print(f"{name:<16}{'mean':>6}{'':>6}{100 * mean_accuracy(runs[k]):>12.2f}")
+    gain = 100 * (mean_accuracy(runs["stage1"]) - mean_accuracy(runs["baseline"]))
+    changes = [100 * (s2["summary"]["accuracy"] - s1["summary"]["accuracy"])
+               for s1, s2 in zip(runs["stage1"], runs["stage2"])]
+    print(f"rho_j {[[round(x, 4) for x in s2['summary']['rho_j']] for s2 in runs['stage2']]}; gates: Stage 1 gain "
+          f"{gain:+.2f} points (> 0), Stage 2 accuracy change {[f'{c:+.2f}' for c in changes]} points (>= -3), "
+          f"S_calls {[round(s2['summary']['S_calls'], 3) for s2 in runs['stage2']]} (> 1)\n")
+    return runs
+
+
+def mean_accuracy(runs):
+    return sum(r["summary"]["accuracy"] for r in runs) / len(runs)
+
+
+def output_json(runs):
+    """Text of one output file. One run: the result file as it is. Several runs (one per seed): the first run at the
+    top level as usual, the others under "other_seeds"; the summary also names the seeds, the accuracy of each run
+    and their mean ("accuracy" stays the accuracy of the first run, which "results" holds)."""
+    first = dict(runs[0])
+    if len(runs) > 1:
+        first["summary"] = dict(first["summary"], seeds=[DecodingRule.parse(r["meta"]["decoding"]).seed for r in runs],
+                                accuracy_by_seed=[r["summary"]["accuracy"] for r in runs],
+                                mean_accuracy=mean_accuracy(runs))
+        first["other_seeds"] = [dict(r) for r in runs[1:]]
+    return json.dumps(first)
 
 
 def pdf_pages(path):
@@ -231,7 +296,8 @@ def write_zip(path, files, texts=()):
 
 
 def write_ckpt_zip(path, model_dir, adapter, heads_dir, policy, calibrator, info):
-    """adapter = extract_adapter(...); info: id, commit, protocol, fingerprint, heads_fingerprint. Checks nothing."""
+    """adapter = extract_adapter(...); info: id, commit, fingerprint, heads_fingerprint and decoding_info(...).
+    Checks nothing."""
     (tensors, config), (policy_text, calibrator) = adapter, shipped_policy(policy, calibrator)
     with tempfile.TemporaryDirectory(dir=Path(path).parent) as tmp:
         save_file(tensors, f"{tmp}/adapter.safetensors", metadata={"format": "pt"})
@@ -253,6 +319,21 @@ def write_ckpt_zip(path, model_dir, adapter, heads_dir, policy, calibrator, info
             cal_note="; `calibrator.json`, the calibrator of the policy (inlined in policy.yaml)" * bool(calibrator),
             sums="\n".join(f"{sha256(src)}  {arc}" for src, arc in files))
         write_zip(path, files, [("README.md", readme)])
+
+
+def decoding_info(protocol, decodings):
+    """README fields about the evaluation protocol: its name, a sentence on the decoding rule, the seed option of
+    the commands. decodings: the `decoding` entries of the stage1 runs (one per seed under a sampled protocol)."""
+    rules = [DecodingRule.parse(text) for text in decodings]
+    line = f"protocol `{protocol}` of `configs/eval_protocol.yaml`"
+    if rules[0].greedy:
+        return dict(protocol=protocol, seed_option="", decoding_note=f"greedy decoding, {line}")
+    seeds = ", ".join(str(r.seed) for r in rules)
+    return dict(protocol=protocol, seed_option=f" --seed {rules[0].seed}",
+                decoding_note=f"{line}: sampled decoding, temperature {rules[0].temperature}, top-k {rules[0].top_k}, "
+                              f"top-p {rules[0].top_p}, one response per problem; one run per seed, seeds {seeds}; "
+                              f"the commands below are the run of seed {rules[0].seed}, which the json files hold "
+                              f"first, and `--seed` selects another")
 
 
 GIT = ["git", "--no-optional-locks", "-C", str(REPO)]
@@ -288,9 +369,11 @@ def build_code_zip(path, commit, logs=()):
 def main():
     global ALLOW_PARTIAL
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for flag, text in (("--id", "student ID"), ("--baseline", "result file -> baseline.json"),
-                       ("--stage1", "result file -> stage1.json"), ("--stage2", "result file -> stage2.json"),
-                       ("--grpo-model", "merged float32 model directory (p2.grpo.export)"),
+    for flag, text in (("--baseline", "result file(s), one per seed -> baseline.json"),
+                       ("--stage1", "result file(s), one per seed -> stage1.json"),
+                       ("--stage2", "result file(s) of the first seed(s) -> stage2.json")):
+        ap.add_argument(flag, required=True, nargs="+", help=text)
+    for flag, text in (("--id", "student ID"), ("--grpo-model", "merged float32 model directory (p2.grpo.export)"),
                        ("--heads", "heads directory (p2.medusa.train)"), ("--policy", "policy YAML of stage2"),
                        ("--report", "report PDF"), ("--out", "output directory")):
         ap.add_argument(flag, required=True, help=text)
@@ -305,7 +388,8 @@ def main():
     name = {k: Path(args.out, f"{args.id}-project2-{k}")
             for k in ("code.zip", "outputs.zip", "report.pdf", "submit.zip", "ckpt.zip")}
     commit = clean_commit()                         # 1. checks: nothing is written before they all pass
-    meta = check_outputs(args)
+    runs = check_outputs(args)
+    meta = {k: runs[k][0]["meta"] for k in FILES}           # the stage1 / stage2 runs share weights, heads and policy
     pages = pdf_pages(args.report)
     need(4 <= pages <= 8, f"{args.report} has {pages} pages, not 4-8")
     m = re.search(r"\\documentclass\s*\[([^\]]*)\]", (REPO / "report" / "report.tex").read_text())
@@ -326,12 +410,13 @@ def main():
     del model
 
     build_code_zip(name["code.zip"], commit, args.logs)        # 2. files
-    write_zip(name["outputs.zip"], [(getattr(args, k), f"{k}.json") for k in ("baseline", "stage1", "stage2")])
+    write_zip(name["outputs.zip"], [(getattr(args, k)[0], f"{k}.json") for k in FILES if len(runs[k]) == 1],
+              [(f"{k}.json", output_json(runs[k])) for k in FILES if len(runs[k]) > 1])
     shutil.copyfile(args.report, name["report.pdf"])
     write_zip(name["submit.zip"], [(name[k], name[k].name) for k in ("code.zip", "report.pdf", "outputs.zip")])
     write_ckpt_zip(name["ckpt.zip"], args.grpo_model, adapter, args.heads, args.policy, args.calibrator,
-                   dict(id=args.id, commit=commit, protocol=meta["stage1"].get("protocol", "main"),
-                        fingerprint=fingerprint, heads_fingerprint=heads_fingerprint))
+                   dict(id=args.id, commit=commit, fingerprint=fingerprint, heads_fingerprint=heads_fingerprint,
+                        **decoding_info(meta["stage1"]["protocol"], [r["meta"]["decoding"] for r in runs["stage1"]])))
     print(f"packaged commit {commit}; report {pages} pages; model fingerprint {fingerprint}; the adapter rebuilds "
           f"the merged weights (max difference {worst:.1e})")
     for k in ("submit.zip", "ckpt.zip"):

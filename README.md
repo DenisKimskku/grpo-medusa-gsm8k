@@ -31,9 +31,14 @@ Every command is run from the repository root. `R=$P2_ARTIFACTS/runs` below.
 ## Evaluation protocol (identical for every system; `configs/eval_protocol.yaml`)
 
 * Prompt: one user turn, `question + PROMPT_SUFFIX` (`p2/common/constants.py`), Qwen3 chat template.
-* Decoding: greedy, one response per problem; no sampling, no voting. float32, fixed batch size.
+* Decoding: one response per problem, no voting, float32. `main` and `fallback` decode greedily (fixed batch size).
+  `sampled` samples (temperature 0.6, top-k 20, top-p 0.95) once per seed (`--seed`; seeds 17, 18, 19): token t of a
+  problem is drawn with a random number fixed by (seed, prompt, t), so a run is a function of the model, the seed and
+  the problem. Accuracy is reported per seed and as the mean over the seeds.
 * Parser: `p2/common/answer.py`; missing or unparsable answers count as incorrect.
-* `--protocol main`: thinking mode, at most 4,096 generated tokens. `--protocol fallback`: non-thinking, 1,024.
+* `--protocol main`: thinking mode, at most 4,096 generated tokens. `--protocol sampled`: thinking mode, at most
+  8,192. `--protocol fallback`: non-thinking, 1,024. The original model and the trained model are always compared
+  under the same line.
 * Model selection uses our validation subset only; the official test split is read by final runs only (`--final`).
 
 ## Data
@@ -76,7 +81,11 @@ python -m p2.medusa.decode --model $S1 --heads $M/heads --policy <policy.yaml> -
 ```
 
 `decode` writes the result file (accuracy, rho, rho_j, tokens, target calls, S_calls, candidate counts) and the
-per-round log `<out>.rounds.jsonl.gz`.
+per-round log `<out>.rounds.jsonl.gz`. It accepts a candidate token only if it is the token the protocol's decoding
+rule (`p2/common/rule.py`) picks from the backbone's own logits: the most likely token under a greedy line, the token
+drawn with the position's random number under `--protocol sampled --seed <s>`. Its output is therefore the AR output
+of `p2.eval.run_eval` under the same line and seed. For a sampled line, `p2.medusa.data` takes the same rule
+(`--temperature`, `--top-k`, `--top-p`, `--seed`, `--max-new`) when it generates the training sequences.
 
 ## Tests
 

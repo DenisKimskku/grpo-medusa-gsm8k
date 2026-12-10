@@ -298,10 +298,10 @@ def main():
     fingerprint = weights_fingerprint(model)                 # identifies the exact weights (caches record the same)
     check_heads_backbone(args.heads, fingerprint)
     heads = load_heads(args.heads, model).eval()
-    cfg, rule = load_policy(args.policy), rule_from_args(args)
-    # One problem at a time (the protocol's batch size is for AR runs). The token limit and the decoding rule can be
-    # overridden as in p2.eval.run_eval; the result file states what was used.
-    settings = dict(protocol, batch_size=1, decoding=rule.describe(),
+    cfg, rule = load_policy(args.policy), rule_from_args(args, protocol)
+    # One problem at a time (the protocol's batch size and time slices are for AR runs). The token limit and the
+    # decoding rule can be overridden as in p2.eval.run_eval; the result file states what was used.
+    settings = dict(thinking=protocol["thinking"], dtype=protocol["dtype"], batch_size=1, decoding=rule.describe(),
                     max_new_tokens=args.max_new or protocol["max_new_tokens"])
     if not rule.greedy:
         settings["random_streams"] = "per problem"           # as p2.eval.run_eval states it

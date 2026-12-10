@@ -4,6 +4,7 @@ import glob
 import gzip
 import json
 import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -13,6 +14,7 @@ from decoding_helpers import (QUESTIONS, SAMPLED, ScriptedHeads, ar_decode, gree
 from p2.common.modelio import load_tokenizer, weights_fingerprint
 from p2.common.prompt import decode_completion, special_ids
 from p2.common.results import read_results, score_completion, write_results
+from p2.common.rule import DecodingRule
 from p2.medusa import decode
 from p2.medusa.heads import save_heads
 from p2.medusa.policy import PolicyConfig
@@ -172,7 +174,9 @@ def command(setup, tmp_path, monkeypatch):
     model, tok, _, problems, _ = setup
     (tmp_path / "configs").mkdir()
     (tmp_path / "configs" / "eval_protocol.yaml").write_text(
-        "toy: {thinking: true, decoding: greedy, max_new_tokens: 12, dtype: float32, batch_size: 20}\n")
+        "toy: {thinking: true, decoding: greedy, max_new_tokens: 12, dtype: float32, batch_size: 20}\n"
+        f"toys: {{thinking: true, decoding: sample, temperature: {SAMPLED.temperature}, top_k: {SAMPLED.top_k}, "
+        f"top_p: {SAMPLED.top_p}, seeds: [{SAMPLED.seed}, 8], max_new_tokens: 10, dtype: float32, quantum: 4}}\n")
     heads_dir = tmp_path / "heads"
     save_heads(random_heads(model, "hydra"), str(heads_dir))
     record = dict(caches=[dict(fingerprint=weights_fingerprint(model))])
@@ -182,9 +186,9 @@ def command(setup, tmp_path, monkeypatch):
     monkeypatch.setattr(decode, "load_model", lambda path, dtype, device: model)
     monkeypatch.setattr(decode, "get_problems", lambda subset, limit=None: problems[:limit] if limit else problems)
 
-    def call(*extra, subset=("--subset", "val")):
+    def call(*extra, subset=("--subset", "val"), protocol="toy"):
         monkeypatch.setattr(sys, "argv", ["decode", "--model", "tiny", "--heads", str(heads_dir), "--policy",
-                                          str(tmp_path / "policy.yaml"), "--protocol", "toy", "--out",
+                                          str(tmp_path / "policy.yaml"), "--protocol", protocol, "--out",
                                           str(tmp_path / "out.json"), *subset, *extra])
         decode.main()
     return call
@@ -212,6 +216,29 @@ def test_command_with_a_sampled_rule_and_another_token_limit(command, setup, tmp
     assert (meta["decoding"], meta["random_streams"], meta["max_new_tokens"]) == (SAMPLED.describe(), "per problem", 10)
     for r, prompt in zip(result["results"], prompts(2)):     # the command's output is the sampled AR output
         assert r["tokens"] == ar_decode(setup[0], prompt, 10, rule=SAMPLED)[0] != greedy_ar(setup[0], prompt, 10)[0]
+
+
+def test_command_under_a_sampled_protocol(command, setup, tmp_path):
+    """A protocol line with `decoding: sample`: the rule comes from the line, the seed from --seed (default: its
+    first seed). The meta block states the run, not the line (no seed list, no AR time slices)."""
+    command("--limit", "2", protocol="toys")
+    first = read_results(str(tmp_path / "out.json"))
+    meta = first["meta"]
+    assert (meta["decoding"], meta["random_streams"], meta["max_new_tokens"]) == (SAMPLED.describe(), "per problem", 10)
+    assert meta["protocol"] == "toys" and meta["batch_size"] == 1 and not {"seeds", "quantum", "temperature"} & set(meta)
+    for r, prompt in zip(first["results"], prompts(2)):
+        assert r["tokens"] == ar_decode(setup[0], prompt, 10, rule=SAMPLED)[0]
+    with pytest.raises(SystemExit, match="other settings"):  # another seed is another run: no mixing of part files
+        command("--limit", "2", "--seed", "8", protocol="toys")
+    for path in glob.glob(str(tmp_path / "out.json*")):
+        Path(path).unlink()
+    command("--limit", "2", "--seed", "8", protocol="toys")
+    other = read_results(str(tmp_path / "out.json"))
+    rule = DecodingRule(SAMPLED.temperature, SAMPLED.top_k, SAMPLED.top_p, 8)
+    assert other["meta"]["decoding"] == rule.describe()
+    for r, prompt in zip(other["results"], prompts(2)):
+        assert r["tokens"] == ar_decode(setup[0], prompt, 10, rule=rule)[0]
+    assert [r["tokens"] for r in other["results"]] != [r["tokens"] for r in first["results"]]
 
 
 def test_command_refuses_heads_of_another_backbone(command, tmp_path):

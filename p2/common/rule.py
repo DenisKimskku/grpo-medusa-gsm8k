@@ -7,6 +7,7 @@ of the model and the prompt. Two decoders that apply the same rule to the same l
 tokens: autoregressive (AR) evaluation (p2.eval.run_eval) and speculative decoding (p2.medusa) both take the rule
 from here, which keeps speculative decoding lossless when the evaluation protocol samples.
 """
+import re
 from dataclasses import dataclass
 
 import torch
@@ -34,6 +35,15 @@ class DecodingRule:
             return "greedy"
         return f"sample T={float(self.temperature)} top_k={int(self.top_k)} top_p={float(self.top_p)} seed={int(self.seed)}"
 
+    @classmethod
+    def parse(cls, text: str) -> "DecodingRule":
+        """The rule a `decoding` entry describes (inverse of describe)."""
+        if text == "greedy":
+            return cls()
+        m = re.fullmatch(r"sample T=(\S+) top_k=(\d+) top_p=(\S+) seed=(\d+)", text)
+        assert m, f"not a decoding rule: {text!r}"
+        return cls(float(m.group(1)), int(m.group(2)), float(m.group(3)), int(m.group(4)))
+
     def uniforms(self, prompt_ids: list, max_new: int):
         """float64 [max_new]: entry t decides generated token t of this prompt (None under the greedy rule).
         max_new must be the token limit of the run: the numbers are those of fastgen.generate with this limit."""
@@ -57,15 +67,29 @@ class DecodingRule:
 GREEDY = DecodingRule()
 
 
-def add_rule_arguments(ap):
-    """Command-line options that select a sampled rule (the same names as in p2.eval.run_eval)."""
-    ap.add_argument("--temperature", type=float, default=None, help="sample at this temperature instead of greedy")
-    ap.add_argument("--top-k", type=int, default=0, help="sampling: keep the k most likely tokens (0 = all)")
-    ap.add_argument("--top-p", type=float, default=1.0, help="sampling: nucleus mass (1.0 = all)")
-    ap.add_argument("--seed", type=int, default=0, help="sampling seed")
-
-
-def rule_from_args(args) -> DecodingRule:
-    if args.temperature is None:
+def protocol_rule(protocol: dict, seed: int = None) -> DecodingRule:
+    """The rule of one entry of configs/eval_protocol.yaml: `decoding: greedy`, or `decoding: sample` with
+    temperature / top_k / top_p. A sampled entry lists its reported seeds; without `seed` the first one is used."""
+    if protocol.get("decoding", "greedy") == "greedy":
         return GREEDY
-    return DecodingRule(args.temperature, args.top_k, args.top_p, args.seed)
+    assert protocol["decoding"] == "sample", f"decoding must be greedy or sample, not {protocol['decoding']!r}"
+    seed = protocol["seeds"][0] if seed is None else seed
+    return DecodingRule(protocol["temperature"], protocol.get("top_k", 0), protocol.get("top_p", 1.0), seed)
+
+
+def add_rule_arguments(ap):
+    """Command-line options of the decoding rule (the same names as in p2.eval.run_eval)."""
+    ap.add_argument("--temperature", type=float, default=None,
+                    help="sample at this temperature (with --top-k / --top-p) instead of the protocol's rule")
+    ap.add_argument("--top-k", type=int, default=0, help="with --temperature: keep the k most likely tokens (0 = all)")
+    ap.add_argument("--top-p", type=float, default=1.0, help="with --temperature: nucleus mass (1.0 = all)")
+    ap.add_argument("--seed", type=int, default=None,
+                    help="sampling seed (default: the first seed of a sampled protocol, else 0)")
+
+
+def rule_from_args(args, protocol: dict = None) -> DecodingRule:
+    """--temperature (with --top-k / --top-p) replaces the protocol's rule; --seed is the seed of either. Without a
+    protocol and without --temperature: greedy."""
+    if args.temperature is not None:
+        return DecodingRule(args.temperature, args.top_k, args.top_p, args.seed or 0)
+    return protocol_rule(protocol, args.seed) if protocol else GREEDY

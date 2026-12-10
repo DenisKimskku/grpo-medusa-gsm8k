@@ -8,7 +8,7 @@ from decoding_helpers import SAMPLED, ar_decode, prompts, tiny_backbone
 from p2.common import fastgen
 from p2.common.modelio import load_tokenizer
 from p2.common.prompt import special_ids
-from p2.common.rule import GREEDY, DecodingRule, add_rule_arguments, rule_from_args
+from p2.common.rule import GREEDY, DecodingRule, add_rule_arguments, protocol_rule, rule_from_args
 
 
 def test_description_is_the_text_of_result_files():
@@ -27,6 +27,47 @@ def test_rule_from_the_command_line():
     assert rule_from_args(ap.parse_args(["--top-k", "20"])) == GREEDY          # no temperature: greedy
     args = ap.parse_args(["--temperature", "0.6", "--top-k", "20", "--top-p", "0.95", "--seed", "17"])
     assert rule_from_args(args) == DecodingRule(0.6, 20, 0.95, 17)
+    assert rule_from_args(ap.parse_args(["--temperature", "0.6"])) == DecodingRule(0.6, 0, 1.0, 0)   # seed default
+
+
+def test_description_is_parsed_back():
+    for rule in (GREEDY, DecodingRule(0.6, 20, 0.95, 17), DecodingRule(1, 0, 1, 0), DecodingRule(0.02, 5, 0.5, 123)):
+        assert DecodingRule.parse(rule.describe()) == rule
+    with pytest.raises(AssertionError, match="not a decoding rule"):
+        DecodingRule.parse("sample T=0.6")
+
+
+def test_rule_of_a_protocol_entry():
+    """configs/eval_protocol.yaml: greedy entries, and a sampled entry whose seed comes from --seed."""
+    ap = argparse.ArgumentParser()
+    add_rule_arguments(ap)
+    greedy = dict(thinking=True, decoding="greedy", max_new_tokens=4096)
+    sampled = dict(thinking=True, decoding="sample", temperature=0.6, top_k=20, top_p=0.95, seeds=[17, 18, 19])
+    assert protocol_rule(greedy) == protocol_rule(dict(thinking=True)) == GREEDY
+    assert protocol_rule(sampled) == DecodingRule(0.6, 20, 0.95, 17)            # default: the first reported seed
+    assert protocol_rule(sampled, 0) == DecodingRule(0.6, 20, 0.95, 0)          # seed 0 is a seed, not "no seed"
+    assert protocol_rule(dict(decoding="sample", temperature=0.5, seeds=[3])) == DecodingRule(0.5, 0, 1.0, 3)
+    assert rule_from_args(ap.parse_args([]), greedy) == GREEDY
+    assert rule_from_args(ap.parse_args([]), sampled) == DecodingRule(0.6, 20, 0.95, 17)
+    assert rule_from_args(ap.parse_args(["--seed", "19"]), sampled) == DecodingRule(0.6, 20, 0.95, 19)
+    assert rule_from_args(ap.parse_args(["--seed", "0"]), sampled) == DecodingRule(0.6, 20, 0.95, 0)
+    # --temperature replaces the protocol's rule as a whole (an experiment, not a protocol run)
+    assert rule_from_args(ap.parse_args(["--temperature", "1.0", "--seed", "5"]), sampled) == DecodingRule(1.0, 0, 1.0, 5)
+    assert rule_from_args(ap.parse_args(["--temperature", "0.6", "--top-k", "20"]), greedy) == DecodingRule(0.6, 20, 1.0, 0)
+    with pytest.raises(AssertionError, match="greedy or sample"):
+        protocol_rule(dict(decoding="beam"))
+
+
+def test_the_protocol_file_states_its_rules():
+    """Every line of the shipped protocol has a rule; the sampled line samples with the seeds it lists."""
+    import yaml
+    from p2.common.constants import REPO_ROOT
+    config = yaml.safe_load((REPO_ROOT / "configs" / "eval_protocol.yaml").read_text())
+    assert protocol_rule(config["main"]) == protocol_rule(config["fallback"]) == GREEDY
+    line = config["sampled"]
+    assert [protocol_rule(line, s).describe() for s in line["seeds"]] == [
+        f"sample T=0.6 top_k=20 top_p=0.95 seed={s}" for s in (17, 18, 19)]
+    assert line["thinking"] and line["dtype"] == "float32" and line["max_new_tokens"] in config["cap_sensitivity"]
 
 
 def test_greedy_pick_is_the_argmax():

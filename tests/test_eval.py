@@ -9,7 +9,7 @@ from p2.common.prompt import decode_completion, special_ids
 from p2.common.results import read_results, write_results
 from p2.common.tiny import make_tiny_model
 from p2.eval import compare
-from p2.eval.run_eval import accuracy_by_cap, evaluate
+from p2.eval.run_eval import accuracy_by_cap, build_parser, evaluate, run_settings
 
 
 @pytest.fixture(scope="module")
@@ -88,3 +88,94 @@ def test_compare_command(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "accuracy 0.4000  (2/5)" in out and "accuracy 0.6000  (3/5)" in out and "B - A  +0.2000" in out
     assert "both right 1 | only A right 1 | only B right 2 | both wrong 1" in out
+
+
+def test_run_settings_follow_the_protocol_line_and_name_what_overrides_it():
+    """What a result file calls a protocol run: no overrides. Options that change the line are named."""
+    import yaml
+    from p2.common.constants import REPO_ROOT
+    from p2.common.rule import GREEDY, DecodingRule
+    config = yaml.safe_load((REPO_ROOT / "configs" / "eval_protocol.yaml").read_text())
+
+    def settings(protocol, *options):
+        args = build_parser().parse_args(["--model", "base", "--subset", "val", "--out", "x.json", "--protocol",
+                                          protocol, *options])
+        return run_settings(args, config[protocol])
+
+    assert settings("main") == (True, 4096, "float32", GREEDY, None, [])
+    assert settings("fallback") == (False, 1024, "float32", GREEDY, None, [])
+    assert settings("main", "--batch-size", "20")[-1] == [] and settings("main", "--batch-size", "8")[-1] == ["batch_size"]
+    # the sampled line: its rule, its time slices, one run per seed; none of this is an override
+    assert settings("sampled") == (True, 8192, "float32", DecodingRule(0.6, 20, 0.95, 17), 256, [])
+    assert settings("sampled", "--seed", "19") == (True, 8192, "float32", DecodingRule(0.6, 20, 0.95, 19), 256, [])
+    assert settings("sampled", "--quantum", "256")[-1] == [] and settings("sampled", "--quantum", "128")[-2:] == (128, ["quantum"])
+    # the validation screening of the GRPO runs: the main line with everything overridden, the same rule text
+    screen = settings("main", "--lora", "c.pt", "--dtype", "bfloat16", "--quantum", "256", "--max-new", "8192",
+                      "--temperature", "0.6", "--top-k", "20", "--top-p", "0.95", "--seed", "17")
+    assert screen[:5] == (True, 8192, "bfloat16", DecodingRule(0.6, 20, 0.95, 17), 256)
+    assert sorted(screen[5]) == ["dtype", "lora", "max_new", "quantum", "temperature"]
+    assert screen[3].describe() == settings("sampled")[3].describe() == "sample T=0.6 top_k=20 top_p=0.95 seed=17"
+    assert settings("main", "--temperature", "0.7")[3:] == (DecodingRule(0.7, 0, 1.0, 0), None, ["temperature"])
+    assert settings("sampled", "--thinking", "0", "--max-new", "100")[-1] == ["thinking", "max_new"]
+
+
+@pytest.fixture
+def command(tmp_path, monkeypatch):
+    """`python -m p2.eval.run_eval` on the tiny model without a GPU: the CUDA bookkeeping of main() is replaced, the
+    protocol file is a small one with a greedy line and a sampled line. Returns a function that runs the command and
+    returns the result file."""
+    import types
+
+    import torch
+
+    from p2.eval import run_eval
+    model = make_tiny_model()
+    problems = [problem(i, g) for i, g in enumerate([3, 12, 40, 7])]
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "eval_protocol.yaml").write_text(
+        "main: {thinking: true, decoding: greedy, max_new_tokens: 12, dtype: float32, batch_size: 2}\n"
+        "sampled: {thinking: true, decoding: sample, temperature: 1.0, top_k: 20, top_p: 0.95, seeds: [5, 6],\n"
+        "          max_new_tokens: 10, dtype: float32, quantum: 4}\n"
+        "cap_sensitivity: [4, 8, 16]\n")
+    monkeypatch.setattr(run_eval, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(run_eval, "load_model", lambda path, dtype: model)
+    monkeypatch.setattr(run_eval, "get_problems", lambda subset, limit=None: problems[:limit] if limit else problems)
+    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", lambda fraction: None)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: types.SimpleNamespace(total_memory=8 * 2 ** 30))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda i: "none")
+
+    def call(name, *options):
+        out = str(tmp_path / f"{name}.json")
+        monkeypatch.setattr(sys, "argv", ["run_eval", "--model", "tiny", "--subset", "val", "--out", out, *options])
+        run_eval.main()
+        return read_results(out)
+    return call
+
+
+def test_command_under_a_greedy_and_a_sampled_protocol_line(command, tok):
+    from p2.common.rule import DecodingRule
+    greedy = command("greedy", "--protocol", "main")
+    meta = greedy["meta"]
+    assert (meta["decoding"], meta["random_streams"], meta["overrides"], meta["quantum"]) == ("greedy", None, [], None)
+    assert (meta["max_new_tokens"], meta["batch_size"], meta["protocol"]) == (12, 2, "main")
+    assert set(greedy["summary"]["by_cap"]) == {"4", "8"}
+
+    first = command("s5", "--protocol", "sampled")                        # the line's rule, its first seed, its slices
+    meta = first["meta"]
+    assert meta["decoding"] == DecodingRule(1.0, 20, 0.95, 5).describe() == "sample T=1.0 top_k=20 top_p=0.95 seed=5"
+    assert (meta["random_streams"], meta["overrides"], meta["quantum"], meta["max_new_tokens"]) == ("per problem", [], 4, 10)
+    assert all(r["n_tokens"] <= 10 for r in first["results"])
+    again, other = command("s5b", "--protocol", "sampled", "--seed", "5"), command("s6", "--protocol", "sampled", "--seed", "6")
+    tokens = lambda result: [r["tokens"] for r in result["results"]]      # noqa: E731
+    assert tokens(again) == tokens(first) != tokens(other) and other["meta"]["overrides"] == []
+    assert other["meta"]["decoding"].endswith("seed=6")
+    # a run of fewer problems or without time slices gives the same answers: one random stream per problem
+    part = command("part", "--protocol", "sampled", "--limit", "2")
+    assert tokens(part) == tokens(first)[:2]
+    # the same rule given as options on the greedy line (the validation screening of the GRPO runs): same tokens up
+    # to the cap, and the run is marked as not a protocol run
+    screen = command("screen", "--protocol", "main", "--temperature", "1.0", "--top-k", "20", "--top-p", "0.95",
+                     "--seed", "5", "--quantum", "4", "--max-new", "10")
+    assert tokens(screen) == tokens(first) and screen["meta"]["decoding"] == first["meta"]["decoding"]
+    assert sorted(screen["meta"]["overrides"]) == ["max_new", "quantum", "temperature"]
