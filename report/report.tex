@@ -337,7 +337,9 @@ A, iteration 800                          & 83.1 & 82.1 & 96.8 \\
 A, weights of 700/800/900 averaged        & 80.6 & 79.6 & 96.2 \\ % src: $A/runs/val/grpo_think_a_avg700_900_g4096.json
 SFT on teacher responses                  & 68.3 & 44.9 & 76.6 \\ % src: $A/runs/val/sft_17b_ep02_g4096.json
 SFT + 600 GRPO iterations                 & 79.5 & 79.3 & 96.4 \\ % src: $A/runs/val/grpo_distill_it600_g4096.json
-\multicolumn{4}{@{}l}{\emph{Sampled line, seed 17, first 600 problems}} \\
+% the three rows below: settings of the sampled line, but runs of 12-09 (code 2aac88b) whose random numbers were drawn
+% per batch, not per problem; fill: replace by protocol runs ($A/runs/val/sampled/, ops/finalists_sampled.sh) if they exist
+\multicolumn{4}{@{}l}{\emph{Sampled (settings of the sampled line), one run, 600 problems}} \\
 Original                                  & 80.3 & 49.0 & 98.7 \\ % src: $A/runs/val/diag/base_sample8192_s17_n600.json
 A, iteration 800                          & 82.5 & 80.5 & 99.7 \\ % src: $A/runs/val/diag/grpo_think_a_it800_sample8192_s17_n600.json
 SFT on teacher responses                  & 73.8 & 46.8 & 87.3 \\ % src: $A/runs/val/diag/sft_17b_ep02_sample8192_s17_n600.json
