@@ -1,17 +1,19 @@
 """Figures of the report. Every sub-command reads log / result files and writes one figure.
 
-    python report/make_figures.py training --run $P2_ARTIFACTS/runs/<name> --out report/figures/training.pdf
-                                           [--window 25] [--fp32 100=<result file> ...]
+    python report/make_figures.py training --run $P2_ARTIFACTS/runs/<name> --checks 0=<result file> 100=<result file> ...
+                                           --out report/figures/training.pdf [--window 25] [--also-cap 2048] [--mark 800]
     python report/make_figures.py caps     --results "Original=<result file>" "GRPO=<result file>"
                                            --out report/figures/caps.pdf
     python report/make_figures.py frontier --sweep "<panel title>=<sweep.json>" [...] --out report/figures/frontier.pdf
 
 Inputs
-  training  a GRPO run directory with train_log.jsonl and val_log.jsonl (written by p2/grpo/trainer.py).
-            --fp32 ITERATION=FILE adds the float32 evaluation of the model exported at that iteration
-            (a result file of p2.eval.run_eval); the validation inside the trainer runs in bfloat16.
+  training  a GRPO run directory with train_log.jsonl (written by p2/grpo/trainer.py) and, for the right panel,
+            --checks ITERATION=FILE: validation result files of p2.eval.run_eval for checkpoints of the run
+            (iteration 0 = the original model). All files hold the same problems. --also-cap N adds the accuracy of
+            the same responses cut after N tokens (summary["by_cap"]); --mark names the checkpoint whose value is
+            written out (default: the last one).
   caps      result files (layout: p2/common/results.py); the figure reads summary["by_cap"]: the accuracy
-            when every greedy response is cut after N generated tokens.
+            when every response is cut after N generated tokens, and the accuracy at the run's own cap.
   frontier  sweep files written by p2.medusa.simulate: {"rows": [{"policy": {...}, "rho", "S_calls", "frontier"}]}.
             A point is one policy; "frontier" marks the policies that no other policy beats in both numbers.
 The output format follows the file name (.pdf for the report). Sizes are in inches and the text is 8 pt: include the
@@ -19,6 +21,7 @@ PDF without scaling (the text width of the report is 6.5 in).
 """
 import argparse
 import json
+import math
 import os
 
 import matplotlib
@@ -96,52 +99,57 @@ def save(fig, path):
 
 
 def training(args):
-    """Left: mean reward and finished rate of the sampled rollouts, per iteration (thin) and as a moving average
-    (thick). Right: greedy validation at the iterations where the trainer validated, with the first and the last
-    value written out, and the float32 exports given with --fp32 (open diamonds)."""
+    """Left: share of the sampled rollouts that are correct, that finish within the training cap and that give the
+    answer in the requested form, as a moving average over --window iterations (single iterations hold 64-128
+    rollouts and scatter widely). Right: validation accuracy of the checkpoints given with --checks, each with its
+    95% binomial interval; the value of the original model (iteration 0) and of the marked checkpoint are written
+    out. A file that was run with a smaller cap than the others appears only in the --also-cap series."""
     train = read_jsonl(os.path.join(args.run, "train_log.jsonl"))
-    val = read_jsonl(os.path.join(args.run, "val_log.jsonl"))
-    assert train and val, "the run has no training iteration or no validation yet"
+    assert train, "the run has no training iteration yet"
+    checks = sorted((int(iteration), read_json(path)) for iteration, path in labelled(args.checks))
     fig, (left, right) = plt.subplots(1, 2, figsize=args.size, constrained_layout=True)
     room = args.size[0] / 2 - 0.45                             # inches a legend may take above one panel
 
     iterations = [row["iteration"] for row in train]
-    for key, label, color in (("mean_reward", "mean reward", BLUE),
-                              ("frac_finished", "finished within the cap", ORANGE)):
-        values = [row[key] for row in train]
-        left.plot(iterations, values, color=color, linewidth=0.5, alpha=0.35)
-        left.plot(iterations, moving_average(values, args.window), color=color, label=label)
-    left.set(xlabel="iteration", ylabel="mean over sampled rollouts", ylim=(0, 1.02),
-             xlim=(0, iterations[-1]))
+    for key, label, color, dashes in (("frac_correct", "correct", BLUE, "-"),
+                                      ("frac_finished", "finished", ORANGE, (0, (5, 1.5))),
+                                      ("frac_strict_format", "#### form", AQUA, (0, (1, 1)))):
+        left.plot(iterations, moving_average([row[key] for row in train], args.window), color=color,
+                  linestyle=dashes, label=label)
+    left.set(xlabel="iteration", ylabel="share of rollouts", ylim=(0, 1.02), xlim=(0, iterations[-1]))
     legend_above(left, *left.get_legend_handles_labels(), room)
 
-    series = (("accuracy", "accuracy", BLUE, "o"), ("accuracy_strict", "strict accuracy", LIGHT_BLUE, "s"),
-              ("finished_rate", "finished", ORANGE, "^"))
-    x = [row["iteration"] for row in val]
-    ends = []                                                  # (x, y) of the first and last point of every series
-    for key, label, color, marker in series:
-        y = [100 * row[key] for row in val]
-        right.plot(x, y, color=color, marker=marker, label=label, **RING)
-        ends += [(x[0], y[0]), (x[-1], y[-1])] if len(x) > 1 else [(x[0], y[0])]
-    for item in args.fp32:                                     # float32 exports: open diamonds in the series colour
-        iteration, path = item.split("=", 1)
-        summary = read_json(path)["summary"]
-        for key, _, color, _ in series:
-            right.plot(int(iteration), 100 * summary[key], marker="D", markersize=5, linestyle="none",
-                       markerfacecolor="white", markeredgecolor=color, markeredgewidth=1.2, zorder=4)
-    low, high = right.get_ylim()
-    for (px, py), ty in zip(ends, spread([py for _, py in ends], 0.07 * (high - low))):
-        first = px == x[0] and len(x) > 1
-        right.annotate(f"{py:.1f}", (px, ty), xytext=(5 if first else -5, 6), textcoords="offset points",
-                       ha="left" if first else "right", va="bottom", fontsize=7.5)
-    right.set(xlabel="iteration", ylabel=f"greedy validation, n = {val[0]['n']} (%)",
-              ylim=(low, high + 0.12 * (high - low)))
-    handles, labels = right.get_legend_handles_labels()
-    if args.fp32:
-        handles.append(Line2D([], [], marker="D", markersize=5, linestyle="none", markerfacecolor="white",
-                              markeredgecolor=INK_2, markeredgewidth=1.2))
-        labels.append("float32 export")
-    legend_above(right, handles, labels, room)
+    if checks:
+        sizes = {check["summary"]["n"] for _, check in checks}
+        assert len(sizes) == 1, f"the checks hold different numbers of problems: {sorted(sizes)}"
+        n = sizes.pop()
+        cap = max(check["meta"]["max_new_tokens"] for _, check in checks)
+        own = [(it, 100 * check["summary"]["accuracy"]) for it, check in checks
+               if check["meta"]["max_new_tokens"] == cap]
+        x, y = [it for it, _ in own], [value for _, value in own]
+        half = [1.96 * math.sqrt(value * (100 - value) / n) for value in y]
+        right.errorbar(x, y, yerr=half, color=BLUE, marker="o", capsize=2, elinewidth=0.8, capthick=0.8,
+                       label=f"cap {cap:,} tokens", zorder=3, **RING)
+        if args.also_cap:
+            cut = [(it, 100 * check["summary"]["by_cap"][str(args.also_cap)]) for it, check in checks]
+            right.plot([it for it, _ in cut], [value for _, value in cut], color=LIGHT_BLUE, marker="s",
+                       markersize=5, linestyle=(0, (5, 1.5)), label=f"cut after {args.also_cap:,}", zorder=2, **RING)
+        marked = x[-1] if args.mark is None else args.mark
+        assert marked in x, f"--mark {marked}: no check of that iteration at cap {cap}"
+        for px in dict.fromkeys((x[0], marked)):               # the first value and the marked one, each once
+            py, reach = y[x.index(px)], half[x.index(px)]
+            right.annotate(f"{py:.1f}", (px, py + reach), xytext=(0, 3), textcoords="offset points", ha="center",
+                           va="bottom", fontsize=7.5)
+        low, high = right.get_ylim()
+        right.set(ylim=(low, high + 0.1 * (high - low)))       # room for the value above the highest interval
+        if args.also_cap:                                      # one series needs no legend: the caption names it
+            handles, labels = right.get_legend_handles_labels()
+            order = sorted(range(len(labels)), key=lambda i: not labels[i].startswith("cap "))
+            legend_above(right, [handles[i] for i in order], [labels[i] for i in order], room)
+        right.set(ylabel="validation accuracy (%)")
+        print(f"checks: n = {n}, cap {cap}, {checks[0][1]['meta']['decoding']}, {checks[0][1]['meta']['dtype']}")
+    last = max(iterations[-1], checks[-1][0] if checks else 0)
+    right.set(xlabel="iteration", xlim=(-0.04 * last, 1.04 * last))
     save(fig, args.out)
 
 
@@ -149,13 +157,17 @@ def caps(args):
     """Accuracy against the number of generated tokens a response may use, one line per result file."""
     files = labelled(args.results)
     assert len(files) <= 3, "at most three result files (three validated colours)"
-    summaries = [read_json(path)["summary"] for _, path in files]
+    runs = [read_json(path) for _, path in files]
+    summaries = [run["summary"] for run in runs]
     same_n = len({summary["n"] for summary in summaries}) == 1  # then n is not repeated in every legend entry
     fig, ax = plt.subplots(figsize=args.size, constrained_layout=True)
-    ends = []                                                  # last point of every line: its value is written out
-    for (label, _), summary, color, marker in zip(files, summaries, (BLUE, ORANGE, AQUA), "os^"):
-        limits = sorted(int(cap) for cap in summary["by_cap"])
-        accuracy = [100 * summary["by_cap"][str(cap)] for cap in limits]
+    ends, every_cap = [], set()                                # last point of every line: its value is written out
+    for (label, _), run, summary, color, marker in zip(files, runs, summaries, (BLUE, ORANGE, AQUA), "os^"):
+        by_cap = {int(cap): value for cap, value in summary["by_cap"].items()}
+        by_cap[run["meta"]["max_new_tokens"]] = summary["accuracy"]      # the run's own cap (uncut responses)
+        limits = sorted(by_cap)
+        accuracy = [100 * by_cap[cap] for cap in limits]
+        every_cap.update(limits)
         ax.plot(limits, accuracy, color=color, marker=marker, **RING,
                 label=label if same_n else f"{label} (n = {summary['n']})")
         ends.append((limits[-1], accuracy[-1]))
@@ -166,8 +178,13 @@ def caps(args):
         ax.annotate(f"{py:.1f}", (px, ty), xytext=(6, 0), textcoords="offset points", va="center", fontsize=7.5)
     for px, py in set(ends) - set(at_edge):
         ax.annotate(f"{py:.1f}", (px, py), xytext=(0, 6), textcoords="offset points", ha="center", fontsize=7.5)
-    ax.set(xlabel="generated tokens allowed per response", ylabel="accuracy (%)",
-           xticks=sorted({int(cap) for summary in summaries for cap in summary["by_cap"]}))
+    ax.set_xscale("log", base=2)                               # caps double from step to step; labels at powers of 2
+    named = [cap for cap in sorted(every_cap) if cap & (cap - 1) == 0]
+    ax.set_xticks(named, [f"{cap:,}" for cap in named])
+    ax.set_xticks([cap for cap in sorted(every_cap) if cap not in named], minor=True)
+    ax.tick_params(axis="x", which="minor", labelbottom=False)
+    ax.grid(False, axis="x", which="minor")
+    ax.set(xlabel="generated tokens allowed per response", ylabel="accuracy (%)")
     ax.margins(x=0.12)
     if len(files) > 1:                                         # one line needs no legend: the caption names it
         legend_above(ax, *ax.get_legend_handles_labels(), args.size[0] - 0.45)
@@ -229,11 +246,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="figure", required=True)
     p = sub.add_parser("training", help="Stage 1: training curves and validation points of one run")
-    p.add_argument("--run", required=True, help="run directory with train_log.jsonl and val_log.jsonl")
+    p.add_argument("--run", required=True, help="run directory with train_log.jsonl")
     p.add_argument("--window", type=int, default=25, help="iterations in the moving average")
-    p.add_argument("--fp32", nargs="*", default=[], metavar="ITERATION=FILE",
-                   help="result files of float32 exports, drawn at their iteration")
-    p.set_defaults(run_figure=training, size=(6.5, 2.0))
+    p.add_argument("--checks", nargs="*", default=[], metavar="ITERATION=FILE",
+                   help="validation result files of checkpoints, drawn at their iteration (0 = original model)")
+    p.add_argument("--also-cap", type=int, help="second series: the same responses cut after this many tokens")
+    p.add_argument("--mark", type=int, help="iteration whose accuracy is written out (default: the last check)")
+    p.set_defaults(run_figure=training, size=(6.5, 2.1))
     p = sub.add_parser("caps", help="Stage 1: accuracy against the token cap")
     p.add_argument("--results", nargs="+", required=True, metavar="LABEL=FILE", help="result files, at most three")
     p.set_defaults(run_figure=caps, size=(3.15, 1.9))
