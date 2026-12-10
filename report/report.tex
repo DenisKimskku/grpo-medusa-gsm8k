@@ -339,14 +339,15 @@ SFT on teacher responses                  & 68.3 & 44.9 & 76.6 \\ % src: $A/runs
 SFT + 600 GRPO iterations                 & 79.5 & 79.3 & 96.4 \\ % src: $A/runs/val/grpo_distill_it600_g4096.json
 % the three rows below: settings of the sampled line, but runs of 12-09 (code 2aac88b) whose random numbers were drawn
 % per batch, not per problem; fill: replace by protocol runs ($A/runs/val/sampled/, ops/finalists_sampled.sh) if they exist
-\multicolumn{4}{@{}l}{\emph{Sampled (settings of the sampled line), one run, 600 problems}} \\
+\multicolumn{4}{@{}l}{\emph{Sampled, one run, first 600 problems}} \\
 Original                                  & 80.3 & 49.0 & 98.7 \\ % src: $A/runs/val/diag/base_sample8192_s17_n600.json
 A, iteration 800                          & 82.5 & 80.5 & 99.7 \\ % src: $A/runs/val/diag/grpo_think_a_it800_sample8192_s17_n600.json
 SFT on teacher responses                  & 73.8 & 46.8 & 87.3 \\ % src: $A/runs/val/diag/sft_17b_ep02_sample8192_s17_n600.json
 B, iteration \todo{}                      & \todo{} & \todo{} & \todo{} \\ % fill: float32 run of the recipe B export on the same 600 problems
 \bottomrule
 \end{tabular}
-\captionof{table}{Comparison runs on validation problems (\%, float32; Fin.: finished responses). SFT: two epochs on the correct thinking-mode
+\captionof{table}{Comparison runs on validation problems (\%, float32; Fin.: finished responses; sampled: settings
+of the sampled line). SFT: two epochs on the correct thinking-mode
 responses of Qwen3-1.7B to 4,614 GRPO-training problems.}
 % src: $A/runs/sft_17b/data.json (n_sequences 4614); $A/runs/teacher/qwen3_1.7b_train_4096.json (5,153 problems, 89.7% correct)
 \label{tab:ablation}
