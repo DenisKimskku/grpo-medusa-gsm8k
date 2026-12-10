@@ -101,7 +101,8 @@ validation responses were cut off (10\% at 4,096), so the cap and not the model 
 original model (73.3\% $\to$ 77.2\% on validation).
 % src: $A/runs/val/base_main.json (cap 2,048: accuracy 0.7333, finished_rate 0.823); base_greedy4096.json (0.7717, 0.902)
 On 12-10 the sampled line was added \todo{one clause: why (recipe B is trained and evaluated with sampling and long
-answers)}. The original and the trained model are always compared under the same line. The file also holds a
+answers)}; the only test-split run that existed then was the original model under the greedy line, and no trained
+model had been run on the test split. The original and the trained model are always compared under the same line. The file also holds a
 non-thinking line (greedy, cap 1,024 tokens) and the submission rule: the thinking-mode GRPO model is submitted if it
 beats the original model by at least 3 points on validation, otherwise a non-thinking one. Cap sensitivity is
 reported by cutting every response after $N$ tokens and parsing it again, which equals a run with cap $N$ under
@@ -118,8 +119,7 @@ Two questions are near-duplicates if their TF-IDF cosine similarity over word 1-
 raw and the digit-masked text) is at least 0.35, or if the cosine similarity of their \texttt{all-MiniLM-L6-v2}
 sentence embeddings~\cite{sbert} is at least 0.82. % src: p2/data/neardup.py TFIDF_MIN, EMBED_MIN
 Connected groups of near-duplicates go to one subset as a whole, so no problem has a near-duplicate in another
-subset; the 300 problems that we had used for exploratory measurements before the split existed were placed in
-validation. % src: p2/data/make_split.py (forced_val, assign_clusters)
+subset; 300 problems used for exploratory measurements before the split existed were placed in validation. % src: p2/data/make_split.py (forced_val, assign_clusters)
 As additional wordings of training questions we use 47,748 ``GSM\_Rephrased'' rows of MetaMathQA~\cite{metamath}
 whose seed problem is in the GRPO or the Medusa subset, keeping only the reworded question and the numeric answer
 of its seed; rows derived from validation or excluded problems, duplicates and rows within the thresholds of a
@@ -241,13 +241,12 @@ float32) with token-identical outputs on 40 problems, and lets 128 rollouts of u
 %      $A/runs/grpo_moon_a/train_log.jsonl (gpu_peak_rollout_gib max 6.54, no out-of-memory retry in 123 iterations)
 
 \paragraph{Precision.}
-The released checkpoint is stored in bfloat16, so loading it in float32 is exact and every base weight lies on the
-bfloat16 grid. % src: safetensors header of the base checkpoint: all 311 tensors BF16
-Merging a small update into such weights would round much of it away, so the sampler applies the update unmerged,
-like the bfloat16 training pass, and the model that we evaluate and submit is the float32 merge. Even unmerged, a
-bfloat16 forward pass realises only part of a small update: after 50 iterations of a non-thinking run, strict
-accuracy on 300 validation problems was 56.0\% (from 47.3\%) in the trainer's bfloat16 validation but 65.3\% (from
-45.3\%) for the float32 export. Checkpoints are therefore selected by float32 evaluations of exported models.
+The released checkpoint is stored in bfloat16, so every base weight lies on the bfloat16 grid and merging a small
+update into such weights would round much of it away. % src: safetensors header of the base checkpoint: all 311 tensors BF16
+The sampler therefore applies the update unmerged, like the bfloat16 training pass, and the model that we evaluate
+and submit is the float32 merge. Even unmerged, a bfloat16 forward pass realises only part of a small update (after
+50 iterations of a non-thinking run, strict accuracy on 300 validation problems was 56.0\% in bfloat16 and 65.3\%
+for the float32 export), so the submitted checkpoint is selected by float32 evaluations of exported models.
 % src: $A/runs/shake_nothink_a/val_log.jsonl (iteration 0: accuracy_strict 0.4733; iteration 50: 0.56);
 %      $A/runs/val300/shake_nothink_a_it50_fallback.json (accuracy_strict 0.6533);
 %      $A/runs/val/base_fallback.json, first 300 result rows = the same problems: 136/300 correct in the "####" form (0.4533);
