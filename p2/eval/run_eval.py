@@ -40,6 +40,7 @@ from p2.common.data import get_problems, load_gsm8k
 from p2.common.modelio import load_model, load_tokenizer, weights_fingerprint
 from p2.common.prompt import decode_completion, encode_prompt, special_ids
 from p2.common.results import score_completion, write_results
+from p2.common.rule import rule_from_args
 
 
 def accuracy_by_cap(tok, problems, token_lists, caps):
@@ -181,8 +182,7 @@ def main():
                 base_model=BASE_MODEL, base_revision=BASE_REVISION,
                 subset=subset, n=len(problems), protocol=args.protocol, overrides=overrides, thinking=thinking,
                 max_new_tokens=max_new, dtype=dtype,
-                decoding="greedy" if args.temperature is None else (f"sample T={args.temperature} top_k={args.top_k} "
-                                                                     f"top_p={args.top_p} seed={args.seed}"),
+                decoding=rule_from_args(args).describe(),     # "greedy" or "sample T=.. top_k=.. top_p=.. seed=.."
                 random_streams=None if args.temperature is None else "per problem",
                 lora_checkpoint=args.lora, quantum=args.quantum, token_budget=token_budget,
                 batch_size=batch_size, vram_cap_gib=args.vram_gib, prompt_suffix=PROMPT_SUFFIX,

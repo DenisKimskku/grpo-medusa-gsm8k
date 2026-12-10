@@ -1,9 +1,10 @@
 """Shared pieces of the speculative-decoding tests: a tiny backbone whose greedy output varies from token to token,
-the plain AR greedy reference, and heads with scripted behaviour."""
+the plain AR reference (greedy, or under a sampled decoding rule), and heads with scripted behaviour."""
 import torch
 
 from p2.common.modelio import load_tokenizer
 from p2.common.prompt import encode_prompt
+from p2.common.rule import GREEDY, DecodingRule
 from p2.common.tiny import make_tiny_model
 from p2.medusa.heads import MedusaHeads
 from p2.medusa.policy import PolicyConfig
@@ -16,6 +17,9 @@ POLICIES = {
     "adaptive": PolicyConfig(3, [3, 2, 2], mass=[0.8, 0.8, 0.8], min_accept=[0.3, 0.2, 0.1]),
     "gated_tree": PolicyConfig(3, [3, 3, 2], min_accept=[0.5, 0.3, 0.2], node_budget=14),
 }
+# A sampled rule for the tiny backbone: its logits are small, so only a low temperature gives a distribution in which
+# the most likely token is drawn at some positions and another one at others (top probability about 0.8).
+SAMPLED = DecodingRule(temperature=0.02, top_k=20, top_p=0.95, seed=7)
 QUESTIONS = ["Tom has 3 apples and buys 4 more. How many apples does he have?",
              "A train travels 60 km per hour for 2 hours. How far does it go?",
              "Ann reads 12 pages a day. How many pages does she read in a week?"]
@@ -38,16 +42,23 @@ def prompts(n: int = 1) -> list:
 
 
 @torch.no_grad()
-def greedy_ar(model, prompt_ids: list, max_new: int, stop_ids=()):
-    """Reference: AR greedy decoding, one full forward per token, no cache, no custom mask.
+def ar_decode(model, prompt_ids: list, max_new: int, stop_ids=(), rule: DecodingRule = GREEDY):
+    """Reference: AR decoding under a decoding rule, one full forward per token, no cache, no custom mask.
     Returns (tokens, hidden [n, d]); hidden[j] is the final hidden state from which tokens[j] was predicted."""
     ids, tokens, hidden = list(prompt_ids), [], []
+    uniform = rule.uniforms(prompt_ids, max_new)             # sampled rule: the number that decides each position
     while not tokens or (tokens[-1] not in stop_ids and len(tokens) < max_new):
         h = model.model(input_ids=torch.tensor([ids])).last_hidden_state[0, -1]
-        tokens.append(int(model.lm_head(h).argmax()))
+        u = None if uniform is None else uniform[len(tokens):len(tokens) + 1]
+        tokens.append(int(rule.pick(model.lm_head(h)[None], u)))
         hidden.append(h)
         ids.append(tokens[-1])
     return tokens, torch.stack(hidden)
+
+
+def greedy_ar(model, prompt_ids: list, max_new: int, stop_ids=()):
+    """ar_decode under the greedy rule."""
+    return ar_decode(model, prompt_ids, max_new, stop_ids)
 
 
 def random_heads(model, arch: str):
@@ -68,7 +79,7 @@ def sometimes(p: float = 0.7):
 
 
 class ScriptedHeads:
-    """Heads that know the AR greedy continuation. tokens / hidden: output of greedy_ar (possibly of several problems,
+    """Heads that know the AR continuation. tokens / hidden: output of ar_decode (possibly of several problems,
     concatenated). A query hidden state is recognised by its nearest row of `hidden`, which gives its position j.
 
     Head k puts `rank` tokens on top of random background logits. If right(k, j) is true and the path so far is the

@@ -10,6 +10,7 @@ from safetensors.torch import load_file
 
 from p2.common.modelio import load_tokenizer, weights_fingerprint
 from p2.common.prompt import encode_prompt
+from p2.common.rule import DecodingRule
 from p2.common.tiny import make_tiny_model
 from p2.medusa.data import build_cache, length_batches, open_cache
 from p2.medusa.heads import MedusaHeads, load_heads
@@ -103,7 +104,7 @@ def test_cache_layout(cache, model):
 
 
 def test_cache_rows_predict_their_tokens(cache, model, tok):
-    assert cache.meta["argmax_match"] == 1.0                       # float32 states, checked while building
+    assert cache.meta["rule_match"] == 1.0                       # float32 states, checked while building
     with torch.no_grad():
         predicted = model.lm_head(hidden_rows(cache)).argmax(-1).numpy()
         last_prompt_state = model.model(input_ids=torch.tensor([encode_prompt(tok, QUESTIONS[3], True)])
@@ -135,7 +136,7 @@ def test_cache_from_result_file_is_identical(cache, model, tok, tmp_path):
     other = open_cache(str(out_dir))
     assert np.array_equal(other.tokens, cache.tokens) and np.array_equal(other.offsets, cache.offsets)
     assert np.array_equal(np.asarray(other.hidden), np.asarray(cache.hidden))
-    assert meta["ids"] == cache.meta["ids"] and meta["argmax_match"] == 1.0
+    assert meta["ids"] == cache.meta["ids"] and meta["rule_match"] == 1.0
     assert meta["generation"]["source"] == results_file and cache.meta["generation"]["source"] == "generated"
     with pytest.raises(FileExistsError):                           # a cache is never overwritten in place
         build(model, tok, out_dir, results_file=results_file)
@@ -158,18 +159,72 @@ def test_result_file_must_hold_this_models_greedy_outputs(cache, model, tok, tmp
     with pytest.raises(AssertionError, match="other settings"):
         from_results(model, tok, tmp_path / "bare", str(tmp_path / "bare.json"))
     stated = result_file(tmp_path / "eval.json", rows, dtype="float32", model_fingerprint=weights_fingerprint(model))
-    assert from_results(model, tok, tmp_path / "stated", stated)["argmax_match"] == 1.0
+    assert from_results(model, tok, tmp_path / "stated", stated)["rule_match"] == 1.0
 
 
 def test_a_failed_build_leaves_no_complete_looking_cache(cache, model, tok, tmp_path):
     # tokens this model would not produce after these prompts (every sequence reversed): the base head does not
     # reproduce them, so the directory must not get a meta.json and cannot be opened as a cache
     rows = [dict(id=cache.meta["ids"][i], tokens=cache.seq(i)[1].tolist()[::-1]) for i in range(len(QUESTIONS))]
-    with pytest.raises(SystemExit, match="argmax_match = 0.0"):
+    with pytest.raises(SystemExit, match="rule_match = 0.0"):
         from_results(model, tok, tmp_path / "wrong", result_file(tmp_path / "eval.json", rows))
     assert os.path.exists(tmp_path / "wrong" / "hidden.f16") and not os.path.exists(tmp_path / "wrong" / "meta.json")
     with pytest.raises(FileNotFoundError):
         open_cache(str(tmp_path / "wrong"))
+
+
+# A sampled rule for the tiny model (its logits are small: only a low temperature gives a peaked distribution).
+SAMPLED = DecodingRule(temperature=0.02, top_k=20, top_p=0.95, seed=3)
+
+
+@torch.no_grad()
+def sampled_generate(model, prompts, max_new, *, greedy, temperature, top_k, top_p, seed, row_streams, **_):
+    """Stand-in for p2.common.fastgen.generate under a sampled rule: token t of a prompt is decided by the uniform
+    number of (seed, prompt, t). Sequence i is cut after max_new - 2 i tokens, like greedy_generate."""
+    assert not greedy and row_streams
+    rule, out = DecodingRule(temperature, top_k, top_p, seed), []
+    for i, prompt in enumerate(prompts):
+        ids, uniform = list(prompt), rule.uniforms(prompt, max_new)
+        for t in range(max_new - 2 * i):
+            h = model.model(input_ids=torch.tensor([ids])).last_hidden_state[0, -1]
+            ids.append(int(rule.pick(model.lm_head(h)[None], uniform[t:t + 1])))
+        out.append(ids[len(prompt):])
+    return out, [False] * len(out), {}
+
+
+def test_cache_of_a_sampled_decoding_rule(cache, model, tok, tmp_path):
+    """The cache of a sampled rule holds the sampled AR outputs; the teacher-forced pass reproduces every token with
+    the same random numbers (rule_match), and a result file is only accepted if it states this very rule."""
+    meta = build(model, tok, tmp_path / "sampled", generate=sampled_generate, rule=SAMPLED)
+    sampled = open_cache(str(tmp_path / "sampled"))
+    assert meta["rule_match"] == 1.0 and meta["generation"]["decoding"] == SAMPLED.describe()
+    assert cache.meta["generation"]["decoding"] == "greedy"
+    assert np.array_equal(sampled.offsets, cache.offsets)                       # same lengths as the greedy cache ...
+    assert 0.1 < (sampled.tokens != cache.tokens).mean()                        # ... but other tokens
+    with torch.no_grad():                                                       # and not what the argmax would give
+        argmax = model.lm_head(hidden_rows(sampled)).argmax(-1).numpy()
+    assert 0.1 < (argmax != sampled.tokens).mean() < 0.9
+
+    rows = [dict(id=sampled.meta["ids"][i], tokens=sampled.seq(i)[1].tolist()) for i in range(len(QUESTIONS))]
+
+    def from_file(name, rule=SAMPLED, **meta):
+        return build_cache(model, tok, PROBLEMS, str(tmp_path / name), thinking=True, max_new=MAX_NEW,
+                           subsets=["medusa"], model_name="tiny", token_budget=250, rule=rule,
+                           results_file=result_file(tmp_path / "eval.json", rows, **meta))
+
+    again = from_file("again", decoding=SAMPLED.describe())
+    assert again["rule_match"] == 1.0
+    assert np.array_equal(np.asarray(open_cache(str(tmp_path / "again")).hidden), np.asarray(sampled.hidden))
+    for n, (rule, stated) in enumerate([(SAMPLED, "greedy"),                                  # file of another rule
+                                        (DecodingRule(), SAMPLED.describe()),
+                                        (DecodingRule(0.02, 20, 0.95, seed=4), SAMPLED.describe())]):
+        with pytest.raises(AssertionError, match="other settings"):
+            from_file(f"refused{n}", rule=rule, decoding=stated)
+    # a file that claims another seed than the one that produced its tokens: the random numbers do not fit the tokens
+    other_seed = DecodingRule(0.02, 20, 0.95, seed=4)
+    with pytest.raises(SystemExit, match="rule_match = 0"):
+        from_file("wrong_seed", rule=other_seed, decoding=other_seed.describe())
+    assert not os.path.exists(tmp_path / "wrong_seed" / "meta.json")
 
 
 def test_length_batches():

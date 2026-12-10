@@ -8,7 +8,8 @@ import sys
 import pytest
 import torch
 
-from decoding_helpers import QUESTIONS, ScriptedHeads, greedy_ar, prompts, random_heads, sometimes, tiny_backbone
+from decoding_helpers import (QUESTIONS, SAMPLED, ScriptedHeads, ar_decode, greedy_ar, prompts, random_heads, sometimes,
+                              tiny_backbone)
 from p2.common.modelio import load_tokenizer, weights_fingerprint
 from p2.common.prompt import decode_completion, special_ids
 from p2.common.results import read_results, score_completion, write_results
@@ -198,8 +199,19 @@ def test_command_end_to_end(command, setup, tmp_path, capsys):
     assert meta["model_fingerprint"] == weights_fingerprint(setup[0]) and len(meta["head_parameters"]) == 3
     assert meta["policy"]["c_max"] == [2, 2] and [r["n_tokens"] for r in result["results"]] == [12, 12]
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["T_Medusa"] == 24
+    assert meta["decoding"] == "greedy" and "random_streams" not in meta
     for r, prompt in zip(result["results"], prompts(2)):     # the command's output is the AR greedy output
         assert r["tokens"] == greedy_ar(setup[0], prompt, 12)[0]
+
+
+def test_command_with_a_sampled_rule_and_another_token_limit(command, setup, tmp_path):
+    command("--limit", "2", "--max-new", "10", "--temperature", str(SAMPLED.temperature), "--top-k",
+            str(SAMPLED.top_k), "--top-p", str(SAMPLED.top_p), "--seed", str(SAMPLED.seed))
+    result = read_results(str(tmp_path / "out.json"))
+    meta = result["meta"]                                    # stated as p2.eval.run_eval states a sampled run
+    assert (meta["decoding"], meta["random_streams"], meta["max_new_tokens"]) == (SAMPLED.describe(), "per problem", 10)
+    for r, prompt in zip(result["results"], prompts(2)):     # the command's output is the sampled AR output
+        assert r["tokens"] == ar_decode(setup[0], prompt, 10, rule=SAMPLED)[0] != greedy_ar(setup[0], prompt, 10)[0]
 
 
 def test_command_refuses_heads_of_another_backbone(command, tmp_path):

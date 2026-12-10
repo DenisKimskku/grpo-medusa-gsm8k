@@ -1,11 +1,13 @@
 """Speculative decoder on a tiny random backbone (CPU, float32): tree verification, cache commit, equality with AR
-greedy decoding for every kind of head and policy, and the call / acceptance accounting."""
+decoding (greedy, and under a sampled decoding rule) for every kind of head and policy, and the call / acceptance
+accounting."""
 import math
 
 import pytest
 import torch
 
-from decoding_helpers import POLICIES, ScriptedHeads, greedy_ar, prompts, random_heads, sometimes, tiny_backbone
+from decoding_helpers import (POLICIES, SAMPLED, ScriptedHeads, ar_decode, greedy_ar, prompts, random_heads, sometimes,
+                              tiny_backbone)
 from p2.medusa import decode
 from p2.medusa.decode import commit, speculative_decode, tree_forward
 from p2.medusa.metrics import rho
@@ -141,6 +143,58 @@ def test_output_equals_ar_greedy(setup, kind, policy):
     check_log(tokens, rounds, calls, POLICIES[policy], N)
     if kind == "never":                                      # no head is ever right: one call per token, like AR
         assert calls == N and rho(rounds) == 0.0 and all(r["K"] == 0 for r in rounds)
+
+
+@pytest.fixture(scope="module")
+def sampled_setup(setup):
+    """The same backbone and prompt under the sampled rule: its AR output and heads that know that output."""
+    model, prompt, G, _ = setup
+    tokens, hidden = ar_decode(model, prompt, N, rule=SAMPLED)
+    different = sum(a != b for a, b in zip(tokens, G))
+    assert different >= N // 4 and len(set(tokens)) > N // 2 # really sampled, and varied
+    own = [int(model.lm_head(h).argmax()) for h in hidden]   # the most likely token at every sampled position ...
+    assert 3 <= sum(a == b for a, b in zip(tokens, own)) <= N - 3     # ... is drawn at some positions, not at others
+    heads = {
+        "oracle": ScriptedHeads(tokens, hidden, n_heads=3),
+        "oracle_rank3": ScriptedHeads(tokens, hidden, n_heads=3, rank=3),
+        "never": ScriptedHeads(tokens, hidden, n_heads=3, right=lambda k, j: False),
+        "mixed": ScriptedHeads(tokens, hidden, n_heads=3, right=sometimes()),
+        "random_hydra": random_heads(model, "hydra"),
+    }
+    return model, prompt, tokens, heads
+
+
+@pytest.mark.parametrize("policy", list(POLICIES))
+@pytest.mark.parametrize("kind", ["oracle", "oracle_rank3", "never", "mixed", "random_hydra"])
+def test_output_equals_ar_under_a_sampled_rule(sampled_setup, kind, policy):
+    """Verification against the sampled rule: the output is the sampled AR output, token for token, whatever the
+    heads propose, and heads that know the sampled continuation are accepted like greedy oracles."""
+    model, prompt, S, heads = sampled_setup
+    tokens, rounds, calls = speculative_decode(model, heads[kind], prompt, N, POLICIES[policy], (), SAMPLED)
+    assert tokens == S
+    check_log(tokens, rounds, calls, POLICIES[policy], N)
+    if kind == "never":
+        assert calls == N and rho(rounds) == 0.0
+    if kind == "oracle" and policy in ("chain2", "chain3"):
+        assert rho(rounds) == 1.0 and calls < N / 2
+
+
+@pytest.mark.parametrize("max_new", [1, 2, 3, 5, 16])
+def test_token_cap_and_stop_token_under_a_sampled_rule(sampled_setup, max_new):
+    model, prompt, S, heads = sampled_setup
+    for kind in ("oracle", "mixed"):
+        tokens, rounds, calls = speculative_decode(model, heads[kind], prompt, max_new, POLICIES["chain3"], (), SAMPLED)
+        assert tokens == S[:max_new]                         # the random numbers of a position do not depend on the cap
+        check_log(tokens, rounds, calls, POLICIES["chain3"], max_new)
+    stop = S[9]
+    first = S.index(stop)                                    # the output ends where the stop token is first drawn
+    tokens, _, _ = speculative_decode(model, heads["oracle"], prompt, N, POLICIES["wide"], {stop}, SAMPLED)
+    assert tokens == S[:first + 1] == ar_decode(model, prompt, N, {stop}, SAMPLED)[0]
+
+
+def test_a_greedy_decoder_does_not_reproduce_the_sampled_output(sampled_setup):
+    model, prompt, S, heads = sampled_setup
+    assert speculative_decode(model, heads["oracle"], prompt, N, POLICIES["chain2"], ())[0] != S
 
 
 @pytest.mark.parametrize("max_new", [1, 2, 3, 4, 5, 7, 16])

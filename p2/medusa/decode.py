@@ -1,22 +1,30 @@
-"""Speculative decoding with future-token heads on a frozen backbone (Stage 2), greedy and lossless.
+"""Speculative decoding with future-token heads on a frozen backbone (Stage 2), lossless.
+
+"The backbone's own next token" below means the token the decoding rule (p2.common.rule) picks from the backbone's
+logits: the most likely token under the greedy rule; under a sampled rule the token at which the cumulative
+distribution (temperature, top-k, nucleus) passes the uniform number of (seed, prompt, position). That number is
+fixed before decoding starts, so the sampled rule is as deterministic as the greedy one and is verified the same way.
 
 Before a round the backbone's own LM head (the base head) has fixed the next token b at hidden state h. One round is
 one backbone forward pass (one target call):
   1. the additional heads read the same h and propose a tree of candidates for the tokens after b (policy.py);
   2. the backbone processes b and all candidates at once on top of the cached prefix; every candidate attends only to
      the prefix and to its own ancestors (tree attention, Cai et al. 2024), so the pass yields the backbone's own
-     greedy next token after every node;
-  3. starting at b, the child that equals the backbone's greedy token is accepted, then the same below that child, and
-     so on. Accepted tokens are exactly the tokens greedy autoregressive (AR) decoding produces, so the output is the
-     AR greedy output (only a floating-point near-tie between two logits could make them differ);
-  4. the greedy token after the last accepted node comes for free (bonus token); it is the next round's b.
+     next token after every node;
+  3. starting at b, the child that equals the backbone's own token is accepted, then the same below that child, and
+     so on. Accepted tokens are exactly the tokens autoregressive (AR) decoding with the same rule produces, so the
+     output is the AR output (only floating-point rounding could make them differ: a near-tie between two logits
+     under the greedy rule, a cumulative probability within rounding distance of the uniform number under a
+     sampled rule);
+  4. the backbone's own token after the last accepted node comes for free (bonus token); it is the next round's b.
 Call counting: the prefill is one target call and every round is one; no call is made after the final token. This is
-the convention under which AR greedy decoding needs exactly one call per generated token.
+the convention under which AR decoding needs exactly one call per generated token.
 
 Run:  python -m p2.medusa.decode --model <dir|base> --heads <dir> --policy configs/policy_chain.yaml --out <file.json>
           (--subset val | --subset test --final | --indices-file f) [--limit N] [--shard i/n]
-          [--ar-results <run_eval file>]
+          [--ar-results <run_eval file>] [--max-new N] [--temperature T --top-k K --top-p P --seed S]
 --heads must be the output folder of p2.medusa.train for this very backbone (its weight fingerprint is checked).
+Without --temperature the rule is greedy; with it, the sampled rule of p2.eval.run_eval with the same options.
 """
 import argparse
 import glob
@@ -35,6 +43,7 @@ from p2.common.data import SUBSETS, get_problems, load_gsm8k
 from p2.common.modelio import load_model, load_tokenizer, weights_fingerprint
 from p2.common.prompt import decode_completion, encode_prompt, special_ids
 from p2.common.results import read_results, score_completion, write_results
+from p2.common.rule import GREEDY, DecodingRule, add_rule_arguments, rule_from_args
 
 from .heads import count_parameters, load_heads
 from .metrics import participation_warnings, round_record, summarize_rounds
@@ -103,13 +112,22 @@ def commit(past, prefix_len: int, path: list):
 
 
 @torch.no_grad()
-def speculative_decode(model, heads, prompt_ids: list, max_new: int, policy_cfg: PolicyConfig, stop_ids) -> tuple:
+def speculative_decode(model, heads, prompt_ids: list, max_new: int, policy_cfg: PolicyConfig, stop_ids,
+                       rule: DecodingRule = GREEDY) -> tuple:
     """Returns (generated tokens, round log, number of target calls). The tokens end with the first stop token or
-    after max_new tokens, like AR greedy decoding with the same limit."""
+    after max_new tokens, like AR decoding with the same rule and limit."""
     assert policy_cfg.max_depth <= heads.n_heads
+    uniform = rule.uniforms(prompt_ids, max_new)             # sampled rule: one number per output position
+
+    def own_tokens(hidden, positions):
+        """The backbone's own token at output position positions[i] (0 = first generated token), read from hidden
+        row i. A position beyond the limit is never used (nothing is proposed there); it reads the last number."""
+        u = None if uniform is None else uniform[[min(p, max_new - 1) for p in positions]]
+        return rule.pick(model.lm_head(hidden), u).tolist()
+
     out = model.model(input_ids=torch.tensor([prompt_ids], device=model.device), use_cache=True)   # call 1: prefill
     past, h = out.past_key_values, out.last_hidden_state[0, -1]
-    tokens, rounds = [int(model.lm_head(h).argmax())], []    # tokens[-1] is the base token of the coming round
+    tokens, rounds = own_tokens(h[None], [0]), []            # tokens[-1] is the base token of the coming round
 
     def finished():
         return tokens[-1] in stop_ids or len(tokens) >= max_new
@@ -120,22 +138,24 @@ def speculative_decode(model, heads, prompt_ids: list, max_new: int, policy_cfg:
         tree = build_tree(tokens[-1], candidates_at(table, 0), policy_cfg, max_new - len(tokens), stop_ids)
         prefix_len = past.get_seq_length()
         hidden = tree_forward(model, past, tree)             # one target call verifies the whole tree
-        greedy = model.lm_head(hidden).argmax(-1).tolist()   # the backbone's own next token after every node
-        path = accepted_path(tree, lambda i: greedy[i])
+        # the backbone's own next token after every node: a node at depth d is output position len(tokens) - 1 + d
+        own = own_tokens(hidden, [len(tokens) + d for d in tree.depth])
+        path = accepted_path(tree, lambda i: own[i])
         commit(past, prefix_len, path)
         rounds.append(round_record(tree, path))
         tokens += [tree.tokens[i] for i in path[1:]]
         if not finished():                                   # otherwise the output ends with an accepted token
-            tokens.append(greedy[path[-1]])                  # bonus token
+            tokens.append(own[path[-1]])                     # bonus token
             h = hidden[path[-1]]
     return tokens, rounds, 1 + len(rounds)
 
 
-def decode_problem(model, tok, heads, cfg: PolicyConfig, problem: dict, thinking: bool, max_new: int) -> dict:
+def decode_problem(model, tok, heads, cfg: PolicyConfig, problem: dict, thinking: bool, max_new: int,
+                   rule: DecodingRule = GREEDY) -> dict:
     """One result row: the fields of every result file plus the counters of speculative decoding."""
     ids, start = special_ids(tok), time.time()
     prompt = encode_prompt(tok, problem["question"], thinking)
-    tokens, rounds, calls = speculative_decode(model, heads, prompt, max_new, cfg, ids.stop_ids)
+    tokens, rounds, calls = speculative_decode(model, heads, prompt, max_new, cfg, ids.stop_ids, rule)
     row = score_completion(problem, tokens, tokens[-1] in ids.stop_ids, decode_completion(tok, tokens), ids.think_close)
     row.update(tokens=tokens, rounds=len(rounds), accepted=sum(r["K"] for r in rounds),
                proposed=sum(r["gamma"] for r in rounds), target_calls=calls, nodes=sum(r["nodes"] for r in rounds),
@@ -185,7 +205,7 @@ def check_ar_results(ar_file: str, ids: list, meta: dict):
 
 
 def compare_with_ar(rows: list, ar_file: str) -> dict:
-    """Token-level agreement with the AR greedy run of the same model (result file of p2.eval.run_eval)."""
+    """Token-level agreement with the AR run of the same model and decoding rule (result file of p2.eval.run_eval)."""
     ar = {r["id"]: r["tokens"] for r in read_results(ar_file)["results"]}
     differing = []
     for r in rows:
@@ -198,7 +218,7 @@ def compare_with_ar(rows: list, ar_file: str) -> dict:
 
 
 def run(model, tok, heads, cfg: PolicyConfig, problems: list, out: str, meta: dict, thinking: bool, max_new: int,
-        shard: tuple = (0, 1), ar_results: str = None):
+        shard: tuple = (0, 1), ar_results: str = None, rule: DecodingRule = GREEDY):
     """Decodes the problems of this shard (problems[i::n]), appending one line per problem to a part file next to
     `out`. Once the part files of all shards cover every problem, writes the result file `out` and the per-round log
     `out`.rounds.jsonl.gz and returns the summary. Starting the same command again continues an interrupted run.
@@ -215,7 +235,7 @@ def run(model, tok, heads, cfg: PolicyConfig, problems: list, out: str, meta: di
         f.write("\n")                                        # the previous run may have died in the middle of a line
         for problem in problems[shard[0]::shard[1]]:
             if problem["id"] not in done:
-                row = decode_problem(model, tok, heads, cfg, problem, thinking, max_new)
+                row = decode_problem(model, tok, heads, cfg, problem, thinking, max_new, rule)
                 f.write(json.dumps(dict(run=run_id, row=row), ensure_ascii=False) + "\n")
                 f.flush()
     done = read_parts(out, run_id)
@@ -252,7 +272,9 @@ def main():
     ap.add_argument("--protocol", default="main", help="entry of configs/eval_protocol.yaml")
     ap.add_argument("--out", required=True)
     ap.add_argument("--shard", default="0/1", help="i/n: decode every n-th problem starting at i (parallel processes)")
-    ap.add_argument("--ar-results", default=None, help="AR greedy result file of the same model, for agreement")
+    ap.add_argument("--ar-results", default=None, help="AR result file of the same model and rule, for agreement")
+    ap.add_argument("--max-new", type=int, default=None, help="override the protocol's token limit")
+    add_rule_arguments(ap)
     args = ap.parse_args()
     if (args.subset is None) == (args.indices_file is None):
         ap.error("give exactly one of --subset and --indices-file")
@@ -276,14 +298,19 @@ def main():
     fingerprint = weights_fingerprint(model)                 # identifies the exact weights (caches record the same)
     check_heads_backbone(args.heads, fingerprint)
     heads = load_heads(args.heads, model).eval()
-    cfg = load_policy(args.policy)
-    settings = dict(protocol, batch_size=1)                  # one problem at a time (the protocol's value: AR runs)
+    cfg, rule = load_policy(args.policy), rule_from_args(args)
+    # One problem at a time (the protocol's batch size is for AR runs). The token limit and the decoding rule can be
+    # overridden as in p2.eval.run_eval; the result file states what was used.
+    settings = dict(protocol, batch_size=1, decoding=rule.describe(),
+                    max_new_tokens=args.max_new or protocol["max_new_tokens"])
+    if not rule.greedy:
+        settings["random_streams"] = "per problem"           # as p2.eval.run_eval states it
     meta = dict(system="medusa", model=path, model_fingerprint=fingerprint, heads=args.heads,
                 heads_fingerprint=weights_fingerprint(heads), heads_config=heads.config,
                 head_parameters=count_parameters(heads), policy=asdict(cfg), subset=subset,
                 protocol=args.protocol, **settings)
-    summary = run(model, tok, heads, cfg, problems, args.out, meta, protocol["thinking"], protocol["max_new_tokens"],
-                  tuple(int(x) for x in args.shard.split("/")), args.ar_results)
+    summary = run(model, tok, heads, cfg, problems, args.out, meta, protocol["thinking"], settings["max_new_tokens"],
+                  tuple(int(x) for x in args.shard.split("/")), args.ar_results, rule)
     if summary:
         print(json.dumps({k: summary[k] for k in ("n", "accuracy", "mean_tokens", "rho", "rho_j", "S_calls", "N_AR",
                                                   "T_AR", "N_Medusa", "T_Medusa", "mean_nodes_per_round")}))

@@ -8,9 +8,10 @@ import numpy as np
 import pytest
 import torch
 
-from decoding_helpers import (POLICIES, QUESTIONS, ScriptedHeads, greedy_ar, prompts, random_heads, sometimes,
-                              tiny_backbone)
+from decoding_helpers import (POLICIES, QUESTIONS, SAMPLED, ScriptedHeads, ar_decode, greedy_ar, prompts,
+                              random_heads, sometimes, tiny_backbone)
 from p2.common.constants import REPO_ROOT
+from p2.common.rule import GREEDY
 from p2.common.modelio import load_tokenizer, weights_fingerprint
 from p2.medusa import simulate as simulate_module
 from p2.medusa.data import build_cache, open_cache
@@ -59,12 +60,12 @@ def assert_same_log(real: list, simulated: list):
         assert a["q"] == pytest.approx(b["q"], abs=1e-4)
 
 
-def check_against_decoder(setup, heads, cfg, max_new=N, stop_ids=()):
+def check_against_decoder(setup, heads, cfg, max_new=N, stop_ids=(), rule=GREEDY):
     """Runs the decoder and the simulator on both problems; returns the decoder's rounds, calls and tokens."""
     model, prompt_list, sequences, _ = setup
     all_rounds, all_calls, all_tokens = [], 0, 0
     for prompt, (G, H) in zip(prompt_list, sequences):
-        tokens, rounds, calls = speculative_decode(model, heads, prompt, max_new, cfg, stop_ids)
+        tokens, rounds, calls = speculative_decode(model, heads, prompt, max_new, cfg, stop_ids, rule)
         n = len(tokens)
         assert tokens == G[:n]                               # what a cache of this run would contain
         table = head_candidates(heads, H[:n], torch.tensor(G[:n]), cfg.c_max[:cfg.max_depth])
@@ -90,6 +91,19 @@ def test_simulator_returns_the_decoder_log(setup, kind, policy):
         assert all(a >= t - 1e-6 for r in rounds for a, t in zip(r["q"], POLICIES[policy].min_accept))
         if kind == "mixed_rank2":                            # the budget is reached, and rounds stop at every depth
             assert max(r["nodes"] for r in rounds) == 14 and {r["gamma"] for r in rounds} == {0, 1, 2, 3}
+
+
+@pytest.mark.parametrize("policy", ["chain3", "wide", "adaptive", "gated_tree"])
+def test_simulator_returns_the_decoder_log_under_a_sampled_rule(setup, policy):
+    """The simulator only needs the AR tokens of the rule and their hidden states: with the sampled sequences it
+    predicts the rounds of the decoder that verifies against the sampled rule."""
+    model, prompt_list, greedy_sequences, _ = setup
+    sequences = [ar_decode(model, p, N, rule=SAMPLED) for p in prompt_list]
+    assert all(s[0] != g[0] for s, g in zip(sequences, greedy_sequences))
+    tokens, hidden = [t for seq, _ in sequences for t in seq], torch.cat([h for _, h in sequences])
+    for heads in (ScriptedHeads(tokens, hidden, n_heads=3, right=sometimes()), setup[3]["random_hydra"]):
+        for max_new in (N, 7):
+            check_against_decoder((model, prompt_list, sequences, None), heads, POLICIES[policy], max_new, rule=SAMPLED)
 
 
 @pytest.mark.parametrize("policy", ["chain3", "adaptive", "gated_tree"])

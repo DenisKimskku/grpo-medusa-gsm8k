@@ -694,7 +694,7 @@ $c_j,\dots,c_{j+k-1}$. Files: `hidden.f16` (float16 memmap `[N_total, 1024]`), `
 * `build_cache` (`:90-139`): either generates greedily with fastgen in float32, or reuses the token ids of a
   `run_eval` result file — after checking that file states greedy decoding, the same thinking mode and cap, float32 and
   this model's fingerprint (`:101-107`). `meta.json` (backbone path + fingerprint, subsets, problem ids, generation
-  settings, `argmax_match`) is written **last** and only if `argmax_match ≥ 0.99` (`:134-138`): a directory without it
+  settings, `rule_match`) is written **last** and only if `rule_match ≥ 0.99` (`:134-138`): a directory without it
   is visibly incomplete; the directory must not exist before (`:111`).
 * `main` (`:150-176`): `--subset` accepts only `train`, `medusa`, `val` (`:153`), never `test`.
 
@@ -702,7 +702,7 @@ $c_j,\dots,c_{j+k-1}$. Files: `hidden.f16` (float16 memmap `[N_total, 1024]`), `
 so the heads should predict *those* tokens (thinking style included), not GSM8K reference solutions; the Medusa paper
 uses self-distillation for the same reason. The training sequences come from the 1,000 medusa problems, which GRPO
 never trained on, so they look like test-time outputs (the code enforces "train or medusa only"; this rationale is
-yours to state). Pilot: 1,000 sequences, 983,734 rows, `argmax_match` 0.999997. **ORIGINAL.**
+yours to state). Pilot: 1,000 sequences, 983,734 rows, `rule_match` 0.999997. **ORIGINAL.**
 
 #### `train.py` — training the heads
 **Loss** (Medusa-1; `p2/medusa/train.py:10-12`):
@@ -1195,7 +1195,7 @@ depth, rounds by $\gamma$ (`p2/medusa/metrics.py:57-60`).
 **Q32. Why train the heads on the model's own greedy outputs?**
 Acceptance is an exact match with the backbone's greedy token, so the target is what the backbone itself generates
 (thinking style included), not the GSM8K reference text — self-distillation as in the Medusa paper. The cache stores
-those tokens and the hidden states that produced them, verified by `argmax_match ≥ 0.99`
+those tokens and the hidden states that produced them, verified by `rule_match ≥ 0.99`
 (`p2/medusa/data.py:84-85`, `:134-136`), on the 1,000 medusa problems that GRPO never trained on (~1 M rows in the
 pilot; rewordings can be added with `--rephrased 1`, `:154`; val/test sequences are refused,
 `p2/medusa/train.py:153-154`, `:216-218`).
@@ -1371,7 +1371,7 @@ From the repository root (`README.md`). Durations are **measured on this machine
 6. **Stage 2 data.** `python -m p2.medusa.data --model $S1 --subset medusa --thinking 1 --max-new 2048 --out
    $M/cache_medusa` (**35 min** for the original model; GRPO answers are shorter) and `python -m p2.medusa.data
    --model $S1 --subset val --from-results $R/val/<model>.json --out $M/cache_val` (**~5 min**). Each prints
-   `n_seqs`, `N_total`, `argmax_match` (≈ 0.99999).
+   `n_seqs`, `N_total`, `rule_match` (≈ 0.99999).
 7. **Heads.** `python -m p2.medusa.train --cache $M/cache_medusa --model $S1 --config configs/medusa_hydra.yaml --out
    $M/heads` → held-out top-1/4/16 per head; **~8.5 min**.
 8. **Policy sweep on validation.** `python -m p2.medusa.simulate --cache $M/cache_val --heads $M/heads --model $S1

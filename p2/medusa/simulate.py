@@ -1,17 +1,18 @@
 """Offline simulator: what the speculative decoder does on a problem, without running the backbone.
 
-Verification is an exact match against greedy decoding. So if the greedy tokens c_0 .. c_{n-1} of a problem and the
-hidden states that produced them are cached (data.py: row j is the state from which the base head predicts c_j), a
-round with base token c_j is fully determined: the heads read row j, the policy builds the same tree as in the decoder,
-and the backbone's greedy token after an accepted node at depth d is c_{j+d+1}. After K accepted tokens the bonus token
+Verification is an exact match against AR decoding under the decoding rule (greedy, or sampled with fixed random
+numbers per problem and position: p2.common.rule). So if the AR tokens c_0 .. c_{n-1} of a problem and the hidden
+states that produced them are cached (data.py: row j is the state from which the base head predicts c_j), a round
+with base token c_j is fully determined: the heads read row j, the policy builds the same tree as in the decoder,
+and the backbone's own token after an accepted node at depth d is c_{j+d+1}. After K accepted tokens the bonus token
 is c_{j+K+1}, the base token of the next round. Policies can therefore be compared in seconds per policy: the head
 candidates are computed once per row and tree shape (head_candidates, batched over rows), then every policy is
 replayed in Python.
 
 The cache stores float16 hidden states and the decoder computes them in float32. A simulated log can therefore differ
 from the real one where a probability is within rounding distance of a threshold or two candidates are almost tied
-(and, for the rest of a problem, if the decoder's backbone pass ever resolves a near-tie between two logits differently
-from the run that produced the cached tokens); compare_logs measures how often that happens.
+(and, for the rest of a problem, if rounding in the decoder's backbone pass ever decides a token differently from the
+run that produced the cached tokens); compare_logs measures how often that happens.
 
 Run:  python -m p2.medusa.simulate --cache <dir> --heads <dir> --model <dir|base> --grid configs/policy_grid.yaml
           --out <sweep.json> [--limit N] [--fit-calibrator <calibrator.json>] [--compare-with <decode round log>]
@@ -43,7 +44,7 @@ from .policy import PolicyConfig, accepted_path, build_tree, fit_calibrator
 
 def simulate(tokens: list, table: list, cfg: PolicyConfig, stop_ids, max_new: int) -> tuple:
     """(round log, number of target calls) of decode.speculative_decode for one cached sequence.
-    tokens: its greedy tokens; table: head_candidates on all its hidden rows with the tokens as base tokens."""
+    tokens: its AR tokens; table: head_candidates on all its hidden rows with the tokens as base tokens."""
     limit = max_new if tokens[-1] in stop_ids else len(tokens)   # no stop token at the end: the cap ended the sequence
     rounds, emitted = [], 1                                       # the prefill emits c_0
 
