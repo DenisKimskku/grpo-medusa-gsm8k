@@ -32,6 +32,7 @@ import time
 
 import numpy as np
 import torch
+from transformers import DynamicCache
 
 from p2.common.constants import BASE_MODEL
 from p2.common.data import SUBSETS, get_problems
@@ -73,6 +74,32 @@ def length_batches(lengths: list, token_budget: int) -> list:
     return batches + [batch] if batch else batches
 
 
+FORWARD_BYTES = 2 ** 29   # bound on the attention entries (rows * heads * columns * width) of one forward pass
+
+
+@torch.no_grad()
+def forward_hidden(model, ids: torch.Tensor, max_bytes: int = None) -> torch.Tensor:
+    """Final hidden states [rows, width, d] of right-padded ids. Padding on the right needs no attention mask:
+    attention is causal, so no real position sees a later pad.
+    A batch whose attention matrices (rows * heads * width * width entries) would exceed max_bytes is fed in blocks
+    of columns, each attending to the cached keys/values of the blocks before it: the same computation (fastgen's
+    prefill does it for resumed rows), with rows * heads * block * width entries per pass. One sequence of 8,000
+    tokens needs 4 GiB per attention matrix in a single float32 pass, which does not fit an 8 GB card."""
+    max_bytes = max_bytes or FORWARD_BYTES
+    rows, width = ids.shape
+    per_column = rows * model.config.num_attention_heads * width * model.dtype.itemsize
+    if per_column * width <= max_bytes:
+        # use_cache=False: the keys/values of a whole batch would be returned otherwise and nobody reads them.
+        return model.model(input_ids=ids, use_cache=False).last_hidden_state
+    block, cache, parts = max(1, max_bytes // per_column), DynamicCache(config=model.config), []
+    for a in range(0, width, block):
+        b = min(width, a + block)
+        position_ids = torch.arange(a, b, device=ids.device)[None].expand(rows, -1)
+        parts.append(model.model(input_ids=ids[:, a:b], position_ids=position_ids, past_key_values=cache,
+                                 use_cache=True).last_hidden_state)
+    return torch.cat(parts, dim=1)
+
+
 @torch.no_grad()
 def write_hidden(model, prompts: list, tokens: list, hidden, offsets, pad_id: int, token_budget: int,
                  rule: DecodingRule = GREEDY, max_new: int = None, logit_rows: int = 1024) -> int:
@@ -85,9 +112,7 @@ def write_hidden(model, prompts: list, tokens: list, hidden, offsets, pad_id: in
         ids = torch.full((len(batch), max(len(inputs[i]) for i in batch)), pad_id, dtype=torch.long)
         for r, i in enumerate(batch):
             ids[r, :len(inputs[i])] = torch.tensor(inputs[i])
-        # Padding on the right needs no attention mask: attention is causal, so no real position sees a later pad.
-        # use_cache=False: the keys/values of a whole batch would be returned otherwise and nobody reads them.
-        h = model.model(input_ids=ids.to(device), use_cache=False).last_hidden_state
+        h = forward_hidden(model, ids.to(device))
         for r, i in enumerate(batch):
             rows = h[r, len(prompts[i]) - 1:len(inputs[i])]    # n rows; rows[j] is the state that predicts tokens[i][j]
             uniform, stored = rule.uniforms(prompts[i], max_new), torch.tensor(tokens[i], device=device)
@@ -112,7 +137,10 @@ def build_cache(model, tok, problems: list, out_dir: str, *, thinking: bool, max
     The model must be float32: the teacher-forced pass then reproduces the stored choices except where rounding
     decides (float32 rounding depends on how rows are batched: a near-tie of two logits under the greedy rule, a
     cumulative probability next to the uniform number under a sampled rule); rule_match measures this. Returns the
-    meta dict."""
+    meta dict.
+    An interrupted build is continued: if out_dir holds the generated tokens (tokens.npy, offsets.npy) but no
+    meta.json, they are reused and only the hidden states are computed. Generating them can take hours, and they
+    are checked like any tokens: rule_match says whether this model produces them after these prompts."""
     ids, fingerprint = special_ids(tok), weights_fingerprint(model)
     if results_file:
         run = read_results(results_file)
@@ -127,9 +155,19 @@ def build_cache(model, tok, problems: list, out_dir: str, *, thinking: bool, max
         missing = sorted(set(by_id) - {r["id"] for r in rows})
         assert not missing, f"the result file lacks {len(missing)} of the selected problems, e.g. {missing[:3]}"
         problems, tokens = [by_id[r["id"]] for r in rows], [list(r["tokens"]) for r in rows]
-    os.makedirs(out_dir)                                       # fails if it exists: a cache is never overwritten
+    saved = [os.path.join(out_dir, name) for name in ("tokens.npy", "offsets.npy")]
+    interrupted = (not results_file and all(os.path.exists(path) for path in saved)
+                   and not os.path.exists(os.path.join(out_dir, "meta.json")))
     prompts = [encode_prompt(tok, p["question"], thinking) for p in problems]
-    if not results_file:
+    if interrupted:
+        flat, offsets = np.load(saved[0]), np.load(saved[1])
+        assert len(offsets) == len(problems) + 1 and offsets[-1] == len(flat), \
+            f"{out_dir} holds the tokens of {len(offsets) - 1} sequences, this build has {len(problems)} problems"
+        tokens = [flat[a:b].tolist() for a, b in zip(offsets[:-1], offsets[1:])]
+        print(f"continuing an interrupted build: the tokens in {out_dir} are reused", flush=True)
+    else:
+        os.makedirs(out_dir)                                   # fails if it exists: a cache is never overwritten
+    if not results_file and not interrupted:
         if generate is None:
             from p2.common.fastgen import generate             # imported here so that tests can run without it
         tokens = generate(model, prompts, max_new, batch_size=batch_size, stop_ids=ids.stop_ids, pad_id=ids.pad_id,
@@ -137,8 +175,9 @@ def build_cache(model, tok, problems: list, out_dir: str, *, thinking: bool, max
 
     offsets = np.cumsum([0] + [len(t) for t in tokens], dtype=np.int64)
     n_total, d = int(offsets[-1]), model.config.hidden_size
-    np.save(os.path.join(out_dir, "tokens.npy"), np.concatenate(tokens).astype(np.int32))
-    np.save(os.path.join(out_dir, "offsets.npy"), offsets)
+    if not interrupted:
+        np.save(saved[0], np.concatenate(tokens).astype(np.int32))
+        np.save(saved[1], offsets)
     print(f"{len(tokens)} sequences, {n_total} tokens: writing their hidden states to {out_dir}", flush=True)
     hidden = np.memmap(os.path.join(out_dir, "hidden.f16"), dtype=np.float16, mode="w+", shape=(n_total, d))
     n_match = write_hidden(model, prompts, tokens, hidden, offsets, ids.pad_id, token_budget, rule, max_new)

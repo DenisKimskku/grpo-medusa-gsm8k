@@ -12,7 +12,7 @@ from p2.common.modelio import load_tokenizer, weights_fingerprint
 from p2.common.prompt import encode_prompt
 from p2.common.rule import DecodingRule
 from p2.common.tiny import make_tiny_model
-from p2.medusa.data import build_cache, length_batches, open_cache
+from p2.medusa.data import build_cache, forward_hidden, length_batches, open_cache
 from p2.medusa.heads import MedusaHeads, load_heads
 from p2.medusa.train import Rows, epoch_pools, evaluate_heads, learning_rate, split_rows, train_heads
 
@@ -171,6 +171,48 @@ def test_a_failed_build_leaves_no_complete_looking_cache(cache, model, tok, tmp_
     assert os.path.exists(tmp_path / "wrong" / "hidden.f16") and not os.path.exists(tmp_path / "wrong" / "meta.json")
     with pytest.raises(FileNotFoundError):
         open_cache(str(tmp_path / "wrong"))
+
+
+def test_wide_batches_are_fed_in_column_blocks(model, tok, monkeypatch):
+    # two right-padded rows of 37 columns; a bound of 3 columns' worth of attention entries forces 13 passes
+    prompts = [encode_prompt(tok, q, True) for q in QUESTIONS[:2]]
+    width = max(len(p) for p in prompts)
+    ids = torch.tensor([p + [0] * (width - len(p)) for p in prompts])
+    whole = forward_hidden(model, ids)
+    passes, forward = [], model.model.forward
+    monkeypatch.setattr(model.model, "forward", lambda **kw: passes.append(kw["input_ids"].shape[1]) or forward(**kw))
+    per_column = 2 * model.config.num_attention_heads * width * 4
+    blocks = forward_hidden(model, ids, max_bytes=3 * per_column)
+    assert passes == [3] * (width // 3) + [width % 3] * (width % 3 > 0) and blocks.shape == whole.shape
+    assert torch.allclose(blocks, whole, atol=1e-5)
+    for r, p in enumerate(prompts):                                 # same next token after every real position
+        assert torch.equal(model.lm_head(blocks[r, :len(p)]).argmax(-1), model.lm_head(whole[r, :len(p)]).argmax(-1))
+
+
+def test_an_interrupted_build_is_continued_with_its_tokens(cache, model, tok, tmp_path):
+    # the state after a crash in the hidden-state pass: tokens and offsets exist, meta.json does not
+    def no_generation(*_, **__):
+        raise AssertionError("the saved tokens must be reused")
+    os.makedirs(tmp_path / "again")
+    np.save(tmp_path / "again" / "tokens.npy", cache.tokens)
+    np.save(tmp_path / "again" / "offsets.npy", cache.offsets)
+    np.memmap(tmp_path / "again" / "hidden.f16", dtype=np.float16, mode="w+", shape=(7, 3)).flush()   # a torn file
+    meta = build(model, tok, tmp_path / "again", generate=no_generation)
+    again = open_cache(str(tmp_path / "again"))
+    assert meta["rule_match"] == 1.0 and meta["ids"] == cache.meta["ids"]
+    assert np.array_equal(again.tokens, cache.tokens) and np.array_equal(again.offsets, cache.offsets)
+    assert np.array_equal(np.asarray(again.hidden), np.asarray(cache.hidden))
+    # tokens of another problem list are refused, and a complete cache is still never overwritten
+    with pytest.raises(AssertionError, match="holds the tokens of 8 sequences"):
+        os.remove(tmp_path / "again" / "meta.json")
+        build_cache(model, tok, PROBLEMS[:5], str(tmp_path / "again"), thinking=True, max_new=MAX_NEW,
+                    subsets=["medusa"], model_name="tiny", generate=no_generation)
+    with pytest.raises(FileExistsError):
+        build(model, tok, cache_dir(cache), generate=greedy_generate)
+
+
+def cache_dir(cache) -> str:
+    return os.path.dirname(cache.hidden.filename)
 
 
 # A sampled rule for the tiny model (its logits are small: only a low temperature gives a peaked distribution).
