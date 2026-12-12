@@ -87,6 +87,45 @@ drawn with the position's random number under `--protocol sampled --seed <s>`. I
 of `p2.eval.run_eval` under the same line and seed. For a sampled line, `p2.medusa.data` takes the same rule
 (`--temperature`, `--top-k`, `--top-p`, `--seed`, `--max-new`) when it generates the training sequences.
 
+## The submitted system (sampled line; commands of the final runs)
+
+Stage 1 = recipe B (`configs/grpo_think_long.yaml`), checkpoint of iteration 160, chosen on validation by
+`scripts/freeze_check.py` (highest mean over the seeds 17/18/19 of the `sampled` line; within 0.5 points the earlier
+checkpoint). Stage 2 = hydra heads trained on the frozen model's own sampled outputs (Medusa and GRPO subsets),
+policy `configs/policy_final.yaml`, chosen on validation by `scripts/select_policy.py`.
+
+```
+A=$P2_ARTIFACTS; R=$A/runs; S1=$A/exports/grpo_think_long_it160; M=$A/medusa/grpo_think_long_it160
+RULE="--temperature 0.6 --top-k 20 --top-p 0.95 --seed 17"
+python scripts/sampler_init.py $R/grpo_think configs/sampler_init_think_a.json      # from recipe A's rollouts (shipped)
+python -m p2.grpo.trainer --config configs/grpo_think_long.yaml
+python -m p2.grpo.export --checkpoint $R/grpo_think_long/checkpoints/iter_000160.pt --out $S1
+for s in 17 18 19; do
+  python -m p2.eval.run_eval --model base --subset val --protocol sampled --seed $s --out $R/val/sampled/base_s$s.json
+  python -m p2.eval.run_eval --model $S1  --subset val --protocol sampled --seed $s --out $R/val/sampled/grpo_think_long_it160_s$s.json
+done
+python scripts/seed_table.py $R/val/sampled base grpo_think_long_it160
+python -m p2.medusa.data --model $S1 --subset medusa --subset train --thinking 1 --max-new 8192 --batch-size 20 $RULE \
+       --quantum 256 --gen-token-budget 20000 --out $M/cache_train
+python -m p2.medusa.data --model $S1 --subset val --thinking 1 --max-new 8192 $RULE \
+       --from-results $R/val/sampled/grpo_think_long_it160_s17.json --out $M/cache_val
+python -m p2.medusa.train --cache $M/cache_train --model $S1 --config configs/medusa_hydra.yaml --out $M/heads
+python -m p2.medusa.simulate --cache $M/cache_val --heads $M/heads --model $S1 --policies configs/policy_grid_final.yaml \
+       --out $M/sweep.json --limit 600
+python scripts/select_policy.py $M/sweep.json configs/policy_final.yaml
+for s in 17 18 19; do
+  python -m p2.eval.run_eval --model base --subset test --final --protocol sampled --seed $s --out baseline_s$s.json
+  python -m p2.eval.run_eval --model $S1  --subset test --final --protocol sampled --seed $s --out stage1_s$s.json
+done
+python -m p2.medusa.decode --model $S1 --heads $M/heads --policy configs/policy_final.yaml --subset test --final \
+       --protocol sampled --seed 17 --ar-results stage1_s17.json --out stage2_s17.json [--shard i/n]
+```
+
+In our runs the training sequences were built in two caches (Medusa subset, GRPO subset; `p2.medusa.train` takes
+`--cache` twice), and the test decoding ran as two shards on two GPUs (an RTX 3070 and an RTX 3080), from the
+artifacts directory with relative `--model` / `--heads` paths so that both shards have the same run identity.
+At 8,192 tokens one float32 decoding process needs up to about 5.5 GB, so two do not fit one 8 GB card.
+
 ## Tests
 
 ```
