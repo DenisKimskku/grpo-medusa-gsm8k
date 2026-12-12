@@ -2,16 +2,15 @@
 % Limit: 4-8 pages, 11pt main text. Page budget per section is given in the comments; do not exceed it.
 % Conventions of this file:
 %   * every number is followed by a comment "% src:" naming the file it was read from ($A = $P2_ARTIFACTS);
-%   * \todo{...} marks a result or a decision that does not exist yet; "% fill:" says where the value will come from;
-%   * \figtodo{width}{height}{text} reserves the space of a figure that report/make_figures.py will write.
+%   * figures are written by report/make_figures.py (the command is in the comment above each figure).
 \documentclass[11pt]{article}
 \usepackage[margin=1in]{geometry}
 \usepackage{amsmath,amssymb,booktabs,graphicx,xcolor,caption,subcaption,enumitem,microtype,multirow}
 \usepackage[hidelinks]{hyperref}
 \setlist{nosep,leftmargin=*}
 \captionsetup{font=small,skip=4pt}
-\newcommand{\todo}[1]{\textcolor{red}{[#1]}}
-\newcommand{\figtodo}[3]{\fbox{\parbox[c][#2][c]{\dimexpr#1-2\fboxsep-2\fboxrule\relax}{\centering\small\todo{#3}}}}
+\usepackage{fontspec}
+\newfontfamily\krfont{Noto Serif CJK KR}[Scale=0.95]   % the author's name in Hangul
 \newcommand{\hash}{\#\#\#\#}
 % Layout: tighter headings and float spacing; no bonus for a page break before a heading (with \raggedbottom that
 % bonus leaves pages partly empty); floats may fill most of a page.
@@ -27,7 +26,7 @@
 \setlength{\textfloatsep}{10pt plus 2pt minus 2pt}\setlength{\floatsep}{8pt plus 2pt minus 2pt}
 
 \title{\vspace{-2.5em}Math Reasoning with GRPO and Speculative Decoding with Medusa Heads on Qwen3-0.6B\vspace{-0.6em}}
-\author{\todo{name} (\todo{student ID})}
+\author{}
 \date{\vspace{-2.2em}}
 
 \begin{document}
