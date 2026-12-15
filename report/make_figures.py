@@ -35,13 +35,14 @@ from matplotlib.lines import Line2D
 # Colour never works alone: every series also has its own marker shape and is named in a legend (print in gray).
 BLUE, ORANGE, AQUA, LIGHT_BLUE = "#257de0", "#f47230", "#00b894", "#84b9f3"
 INK, INK_2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
+FONT = 11                                                     # pt at print size: the report's 11pt text
 RING = dict(markeredgecolor="white", markeredgewidth=0.8)     # white ring: markers stay readable on top of lines
 
 
 def style():
     plt.rcParams.update({
-        "font.size": 8, "axes.titlesize": 8, "axes.labelsize": 8, "xtick.labelsize": 7.5, "ytick.labelsize": 7.5,
-        "legend.fontsize": 7.5, "legend.frameon": False, "text.color": INK, "axes.labelcolor": INK_2,
+        "font.size": FONT, "axes.titlesize": FONT, "axes.labelsize": FONT, "xtick.labelsize": FONT,
+        "ytick.labelsize": FONT, "legend.fontsize": FONT, "legend.frameon": False, "text.color": INK, "axes.labelcolor": INK_2,
         "xtick.color": INK_2, "ytick.color": INK_2, "axes.edgecolor": AXIS, "axes.linewidth": 0.6,
         "axes.spines.top": False, "axes.spines.right": False, "axes.grid": True, "axes.axisbelow": True,
         "grid.color": GRID, "grid.linewidth": 0.6, "lines.linewidth": 1.5, "lines.markersize": 6,
@@ -139,7 +140,7 @@ def training(args):
         for px in dict.fromkeys((x[0], marked)):               # the first value and the marked one, each once
             py, reach = y[x.index(px)], half[x.index(px)]
             right.annotate(f"{py:.1f}", (px, py + reach), xytext=(0, 3), textcoords="offset points", ha="center",
-                           va="bottom", fontsize=7.5)
+                           va="bottom", fontsize=FONT)
         low, high = right.get_ylim()
         right.set(ylim=(low, high + 0.1 * (high - low)))       # room for the value above the highest interval
         if args.also_cap:                                      # one series needs no legend: the caption names it
@@ -174,18 +175,20 @@ def caps(args):
     low, high = ax.get_ylim()
     largest = max(px for px, _ in ends)                        # lines that end there get their label on the right,
     at_edge = [end for end in ends if end[0] == largest]       # a line that ends earlier gets it above its last point
-    for (px, py), ty in zip(at_edge, spread([py for _, py in at_edge], 0.09 * (high - low))):
-        ax.annotate(f"{py:.1f}", (px, ty), xytext=(6, 0), textcoords="offset points", va="center", fontsize=7.5)
+    for (px, py), ty in zip(at_edge, spread([py for _, py in at_edge], 0.16 * (high - low))):
+        ax.annotate(f"{py:.1f}", (px, ty), xytext=(6, 0), textcoords="offset points", va="center", fontsize=FONT)
     for px, py in set(ends) - set(at_edge):
-        ax.annotate(f"{py:.1f}", (px, py), xytext=(0, 6), textcoords="offset points", ha="center", fontsize=7.5)
+        ax.annotate(f"{py:.1f}", (px, py), xytext=(0, 6), textcoords="offset points", ha="center", fontsize=FONT)
     ax.set_xscale("log", base=2)                               # caps double from step to step; labels at powers of 2
-    named = [cap for cap in sorted(every_cap) if cap & (cap - 1) == 0]
+    powers = [cap for cap in sorted(every_cap) if cap & (cap - 1) == 0]
+    named = powers[::2] if len(powers) > 4 else powers         # at 11pt every second power of two has room
     ax.set_xticks(named, [f"{cap:,}" for cap in named])
     ax.set_xticks([cap for cap in sorted(every_cap) if cap not in named], minor=True)
     ax.tick_params(axis="x", which="minor", labelbottom=False)
     ax.grid(False, axis="x", which="minor")
-    ax.set(xlabel="generated tokens allowed per response", ylabel="accuracy (%)")
-    ax.margins(x=0.12)
+    ax.set(xlabel="tokens allowed per response", ylabel="accuracy (%)")
+    ax.margins(x=0.06)
+    ax.set_xlim(right=ax.get_xlim()[1] * 2.2)                  # room on the right for the end labels
     if len(files) > 1:                                         # one line needs no legend: the caption names it
         legend_above(ax, *ax.get_legend_handles_labels(), args.size[0] - 0.45)
     save(fig, args.out)
@@ -224,21 +227,24 @@ def frontier(args):
         fig.canvas.draw()                                      # fixes the axis limits, so label boxes can be compared
         placed = []
         for row in front:                                      # a label that would cover an earlier one is left out
-            text = ax.annotate(policy_label(row["policy"]), (row["S_calls"], 100 * row["rho"]), xytext=(4, 4),
-                               textcoords="offset points", fontsize=7, color=INK)
+            right_half = ax.transLimits.transform((row["S_calls"], 100 * row["rho"]))[0] > 0.5
+            text = ax.annotate(policy_label(row["policy"]), (row["S_calls"], 100 * row["rho"]),
+                               xytext=(-4 if right_half else 4, 5), ha="right" if right_half else "left",
+                               textcoords="offset points", fontsize=FONT, color=INK)
             box = text.get_window_extent()
             if any(box.overlaps(other) for other in placed):
                 text.remove()
             else:
                 placed.append(box)
-        ax.set_title(title, loc="left")
-        ax.set_xlabel(r"$S_\mathrm{calls}$ (autoregressive decoding = 1)")
-    axes[0][0].set_ylabel(r"acceptance rate $\rho$ (%)")
+        if title:
+            ax.set_title(title, loc="left")
+        ax.set_xlabel(r"$S_\mathrm{calls}$ (AR decoding = 1)")
+    axes[0][0].set_ylabel(r"acceptance $\rho$ (%)")
     keys = [Line2D([], [], marker="o", linestyle="none", markerfacecolor=BLUE, **RING),
             Line2D([], [], marker="s", linestyle="none", markerfacecolor=ORANGE, **RING),
             Line2D([], [], marker="o", linestyle="none", markerfacecolor="white", markeredgecolor=INK_2)]
-    fig.legend(keys, ["chain", "tree", "open: dominated"], loc="outside lower center", ncol=3, handletextpad=0.3,
-               columnspacing=1.5)
+    fig.legend(keys, ["chain", "tree", "dominated"], loc="outside lower center", ncol=3, handletextpad=0.2,
+               columnspacing=0.8)
     save(fig, args.out)
 
 
@@ -252,13 +258,13 @@ def main():
                    help="validation result files of checkpoints, drawn at their iteration (0 = original model)")
     p.add_argument("--also-cap", type=int, help="second series: the same responses cut after this many tokens")
     p.add_argument("--mark", type=int, help="iteration whose accuracy is written out (default: the last check)")
-    p.set_defaults(run_figure=training, size=(6.5, 2.1))
+    p.set_defaults(run_figure=training, size=(6.5, 2.3))
     p = sub.add_parser("caps", help="Stage 1: accuracy against the token cap")
     p.add_argument("--results", nargs="+", required=True, metavar="LABEL=FILE", help="result files, at most three")
-    p.set_defaults(run_figure=caps, size=(3.15, 1.9))
+    p.set_defaults(run_figure=caps, size=(3.15, 2.25))
     p = sub.add_parser("frontier", help="Stage 2: acceptance rate against call speed-up over policies")
     p.add_argument("--sweep", nargs="+", required=True, metavar="TITLE=FILE", help="sweep files, one panel each")
-    p.set_defaults(run_figure=frontier, size=(3.15, 1.9))
+    p.set_defaults(run_figure=frontier, size=(3.15, 2.35))
     for p in sub.choices.values():
         p.add_argument("--out", required=True, help="figure file to write (.pdf)")
         p.add_argument("--size", type=float, nargs=2, metavar=("WIDTH", "HEIGHT"),

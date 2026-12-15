@@ -8,9 +8,9 @@
 \usepackage{amsmath,amssymb,booktabs,graphicx,xcolor,caption,subcaption,enumitem,microtype,multirow}
 \usepackage[hidelinks]{hyperref}
 \setlist{nosep,leftmargin=*}
-\captionsetup{font=small,skip=4pt}
+\captionsetup{skip=4pt}
 \usepackage{fontspec}
-\newfontfamily\krfont{Noto Serif CJK KR}[Scale=0.95]   % the author's name in Hangul
+\newfontfamily\krfont{Noto Serif CJK KR}   % the author's name in Hangul
 \newcommand{\hash}{\#\#\#\#}
 % Layout: tighter headings and float spacing; no bonus for a page break before a heading (with \raggedbottom that
 % bonus leaves pages partly empty); floats may fill most of a page.
@@ -60,9 +60,8 @@ We fine-tuned Qwen3-0.6B on GSM8K with a GRPO implementation written from scratc
 parameters) and then trained future-token heads on the frozen result. % src: 20,185,088, see Section 2.2
 Under an evaluation protocol fixed on validation data, before the test-split runs that use it, mean test
 accuracy over three sampling seeds rose from 77.56\% (original model) to 81.20\% (GRPO; $+3.6$ points, 95\% paired
-interval $[+2.4,+4.9]$). Speculative decoding accepts a proposed token only if it equals the token that the
-decoding rule of the evaluation picks for the same model, so it reproduces the autoregressive output (5 of 1,319
-problems differ, through float32 rounding; same accuracy), with $\rho=99.77$\% and $S_\text{calls}=1.134$. Every
+interval $[+2.4,+4.9]$). Speculative decoding accepts a proposed token only if it equals the token the evaluation's
+decoding rule picks, so it reproduces the autoregressive output (5 of 1,319 differ by float32 rounding), with $\rho=99.77$\% and $S_\text{calls}=1.134$. Every
 checkpoint, threshold and policy was selected on a validation split of the official training set.
 % src: python ops/seed_table.py-style paired bootstrap over problems, test files (+3.64, [+2.43, +4.85]); stage2.json summary.ar_differing_problems = 5
 
@@ -87,12 +86,11 @@ in the last \texttt{\textbackslash boxed\{\}}, else the last number; a response 
 block has no answer and counts as wrong. The headline is this \emph{lenient} accuracy; \emph{strict} accuracy
 accepts only the ``\hash'' form. $T$ counts thinking tokens and the stop token. % src: p2/common/answer.py, results.py
 
-The protocol file was committed on 2026-12-06, before the first training run, and changed twice, each time on
-validation data only and before any test-split run with the changed setting. On 12-09 the greedy cap was raised
-from 2,048 to 4,096 tokens, because at 2,048 tokens 18\% of the original model's responses were cut off (its
-validation accuracy: 73.3\% $\to$ 77.2\%). On 12-10 the sampled line was added for a second recipe that trains in
-this regime; the only test-split run then was the original model under the greedy line. Original and trained model
-are always compared under the same line. The submission rule in the file: the thinking-mode GRPO model is
+The protocol file was committed on 2026-12-06, before the first training run, and changed twice, on validation
+data only and before any test-split run with the changed setting: on 12-09 the greedy cap went from 2,048 to 4,096
+tokens (at 2,048, 18\% of the original model's responses were cut off; validation 73.3\% $\to$ 77.2\%), and on
+12-10 the sampled line was added for a recipe that trains in this regime (the only test-split run then: the original
+model, greedy). Original and trained model are always compared under the same line. The submission rule in the file: the thinking-mode GRPO model is
 submitted if it beats the original model by at least 3 points on validation. Cap sensitivity is measured by cutting
 responses after $N$ tokens, which equals a run with cap $N$ under either line.
 % src: git log -- configs/eval_protocol.yaml (7f7b920: 12-06 21:28; 2aac88b: 12-09 00:03; 1cb8073: 12-10 11:31);
@@ -101,9 +99,8 @@ responses after $N$ tokens, which equals a run with cap $N$ under either line.
 \paragraph{Data.}
 The official test split (1,319 problems) is evaluated in the final runs only. The 7,473 official training
 problems~\cite{gsm8k} are split into 5,153 for GRPO, 1,000 for Medusa head training and 1,200 for validation; 120
-near-duplicates of test problems are excluded. Two questions are near-duplicates if the TF-IDF cosine of their word
-1--2-grams is at least 0.35 or the cosine of their \texttt{all-MiniLM-L6-v2} embeddings~\cite{sbert} at least 0.82;
-connected groups go to one subset. % src: splits/split_v1.json meta.counts; p2/data/neardup.py; p2/data/make_split.py
+near-duplicates of test problems are excluded. Near-duplicates: TF-IDF cosine of word 1--2-grams $\ge0.35$ or
+\texttt{all-MiniLM-L6-v2}~\cite{sbert} cosine $\ge0.82$; connected groups go to one subset. % src: splits/split_v1.json meta.counts; p2/data/neardup.py; p2/data/make_split.py
 As additional wordings of training questions we use 47,748 ``GSM\_Rephrased'' rows of MetaMathQA~\cite{metamath}
 whose seed problem is a GRPO or Medusa problem, with the seed's answer; an independent check compared all 53,901
 training questions with the 2,519 validation and test questions and found no near-duplicate pair.
@@ -123,7 +120,7 @@ completion that ends within the training cap with a correct ``\hash'' answer, 0.
 rule of the parser, else 0; a completion that is cut off earns nothing, which teaches the model to finish.
 
 \begin{table}[t]
-\centering\small
+\centering
 \begin{tabular}{lcc}
 \toprule
  & Recipe A & Recipe B \\
@@ -132,7 +129,7 @@ Problems $Q$ $\times$ completions $G$ & $8\times8$ & $8\times16$ \\
 Rollout sampling & $\tau=0.8$, full vocabulary & $\tau=0.6$, top-$k$ 20, top-$p$ 0.95 \\
 Training cap (tokens) & 1,536 & 8,192 \\
 KL weight $\beta$ & 0.02 & 0 \\
-Iterations (median tokens per iteration) & 1,273 (52,000) & 294 (193,000) \\
+Iterations (median tokens/iteration) & 1,273 (52,000) & 294 (193,000) \\
 Evaluation line & greedy & sampled \\
 \bottomrule
 \end{tabular}
@@ -169,7 +166,7 @@ from $\pi_\theta$ and never negative.
 The loss is one mean over all generated tokens of the iteration, as in DAPO~\cite{dapo}, not a mean per completion,
 whose factor $1/|o_i|$ favours short correct and long wrong completions~\cite{drgrpo}. We take one optimizer step
 per batch of rollouts, as DeepSeekMath does, so $w_{i,t}=1$, the clip is inactive and the first term is the policy
-gradient with the group mean as baseline (several passes per batch are implemented and tested, not used).
+gradient with the group mean as baseline.
 
 \subsection{Implementation}\label{sec:impl}
 % LoRA written from scratch (rank, targets, parameters); fast batched sampler (what makes it fast; exactness);
@@ -190,10 +187,9 @@ change per step grows with rank and module count (rank-64 test: KL estimate 0.00
 
 \paragraph{Memory, speed and precision.}
 The update uses gradient checkpointing and computes the loss over the 151,936-entry vocabulary in chunks of 1,024
-positions. Rollouts and evaluations use our own batched generation loop (finished rows leave at once, key/value cache
-updated in place): 715 against 200 tokens/s for the library's \texttt{generate} on the same prompts, and
-token-identical greedy output in float32. For 8,192-token runs it works in time slices of 256 tokens, regrouping
-running rows by length, which doubled the rows per step and fits 128 rollouts of up to 8,192 tokens into 8~GB.
+positions. Rollouts and evaluations use our own batched generation loop (finished rows leave at once, cache updated in
+place; 715 against 200 tokens/s for the library's \texttt{generate}, token-identical in float32); in time slices of
+256 tokens it regroups running rows by length, which fits 128 rollouts of up to 8,192 tokens into 8~GB.
 % src: p2/common/fastgen.py docstring; $A/scratch/B/chain4.log, chain5.log; $A/runs/grpo_moon_a/train_log.jsonl (no OOM)
 The released weights are bfloat16, so a small update merged into them is partly rounded away: the sampler applies
 the update unmerged, and the evaluated and submitted model is the float32 merge. A bfloat16 pass realises only part
@@ -229,7 +225,7 @@ the exported model reproduces the logits of the unmerged model to $6\times10^{-5
 % src (Table 3): validation = $A/runs/val/{base_greedy4096,grpo_think_a_it800_g4096}.json and $A/runs/val/sampled/*_s{17,18,19}.json
 %      (means over seeds); test = $A/runs/test/baseline.json (greedy) and $A/runs/test/sampled/{baseline,stage1}_s{17,18,19}.json
 \begin{table}[t]
-\centering\small
+\centering
 \begin{tabular}{llcccccc}
 \toprule
  & & \multicolumn{4}{c}{Validation (1,200 problems)} & \multicolumn{2}{c}{Test (1,319)} \\
@@ -275,15 +271,15 @@ generated tokens.}
 \label{fig:caps}
 \end{minipage}\hfill
 \begin{minipage}[c]{0.49\textwidth}
-\centering\footnotesize
-\begin{tabular}{@{}l@{\hspace{.6em}}c@{\hspace{.8em}}c@{\hspace{.8em}}c@{}}
+\centering
+\begin{tabular}{@{}l@{\hspace{.6em}}c@{\hspace{.6em}}c@{\hspace{.6em}}c@{}}
 \toprule
 Model & Acc. & Strict & Fin. \\
 \midrule
 \multicolumn{4}{@{}l}{\emph{Greedy line, 1,200 problems}} \\
 Original                                  & 77.2 & 47.7 & 90.2 \\
 A, iteration 800                          & 83.1 & 82.1 & 96.8 \\
-A, weights of 700/800/900 averaged        & 80.6 & 79.6 & 96.2 \\ % src: $A/runs/val/grpo_think_a_avg700_900_g4096.json
+A, 700/800/900 averaged                   & 80.6 & 79.6 & 96.2 \\ % src: $A/runs/val/grpo_think_a_avg700_900_g4096.json
 SFT on teacher responses                  & 68.3 & 44.9 & 76.6 \\ % src: $A/runs/val/sft_17b_ep02_g4096.json
 SFT + 600 GRPO iterations                 & 79.5 & 79.3 & 96.4 \\ % src: $A/runs/val/grpo_distill_it600_g4096.json
 \multicolumn{4}{@{}l}{\emph{Sampled line, 1,200 problems, mean over seeds}} \\
@@ -309,8 +305,8 @@ before and 86.4\% after training, and the median response falls from 749 to 551 
 %      original unfinished 117: GRPO finished 0.829, correct 0.5214; original finished 1083: 0.8550 -> 0.8643;
 %      of the 117: 115 responses without "</think>"; in 90 the last 30 token ids occur earlier in the response
 %      (0 of the first 117 finished responses); median n_tokens 749 / 551
-Iteration 800 is the best of seven noisy checkpoints after iteration 600 (80.5--83.1\%, intervals $\pm2.1$ points);
-the average of the weights of iterations 700--900 scores 80.6\%. Sampling with a long cap removes the same failure:
+Iteration 800 is the best of seven noisy checkpoints after iteration 600 (80.5--83.1\%, intervals $\pm2.1$);
+averaging the weights of iterations 700--900 gives 80.6\%. Sampling with a long cap removes the same failure:
 the original model finishes 98.4\% of its sampled responses and reaches 80.7\%, so recipe A's advantage over
 the original model was about 2 points under sampling (82.5\% against 80.3\% on 600 problems, one run each).
 % src: $A/runs/val/grpo_think_a_it{600..1200}*; $A/runs/val/diag/{base,grpo_think_a_it800}_sample8192_s17_n600.json
@@ -320,20 +316,17 @@ copied the longer reasoning without the accuracy and fell to 68.3\%, and GRPO fr
 % src: $A/runs/val/teacher_qwen3_1.7b_bf16_4096.json (0.8892, bfloat16), sft_17b_ep02_g4096.json, grpo_distill_it600_g4096.json
 
 \paragraph{Recipe B improves reasoning in long answers.}
-Recipe B was trained in the regime of the sampled line and is the submitted model: after 160 iterations it scores
-85.1\% on validation against 80.7\% for the original model (three seeds each), the larger gain of the two recipes
-under the line on which each is evaluated, so the submission rule selects it. On the test split the gain is
-$+3.6$ points (77.6\% $\to$ 81.2\%). The model does not finish more often than the original (96.7\% against 98.4\%
-of sampled validation responses); instead its responses grow (1,399 $\to$ 1,651 tokens on validation) and the gain lies in the long
-ones: cut after 4,096 tokens, both models score 76.2\% on the test split (seed 17), and the difference builds up
+Recipe B, the submitted model, scores 85.1\% on validation after 160 iterations against 80.7\% for the original
+model (three seeds each), the larger gain of the two recipes on its own line, so the submission rule selects it; on
+the test split the gain is $+3.6$ points (77.6\% $\to$ 81.2\%). It does not finish more often (96.7\% against
+98.4\%); its responses grow (1,399 $\to$ 1,651 tokens) and the gain lies in the long ones: cut after 4,096 tokens, both models score 76.2\% on the test split (seed 17), and the difference builds up
 between 4,096 and 8,192 tokens (Figure~\ref{fig:caps}). Strict accuracy rises from 46\% to 80\%: the trained model
 almost always ends with ``\hash''.
 % src: $A/runs/test/sampled/{baseline,stage1}_s17.json summary.by_cap["4096"] = 0.762 / 0.762; validation means above
-Training longer did not help. Rollouts kept getting longer (1,760 tokens on average in iterations 141--160, 2,270
-around iteration 280), and the float32 validation runs of iteration 240 were 1.6 points below those of iteration
-160 on the same two seeds (interval $[-2.8,-0.4]$), while the cheaper bfloat16 screening runs on 600 problems had
-ranked iteration 240 first (84.8\% against 83.5\%). We stopped at iteration 294 and froze iteration 160 by the rule
-of Section~\ref{sec:impl}.
+Training longer did not help: rollouts kept growing (1,760 tokens in iterations 141--160, 2,270 around 280), and
+iteration 240 was 1.6 points below iteration 160 on the same two float32 seeds (interval $[-2.8,-0.4]$), although
+the bfloat16 screening on 600 problems had ranked it first (84.8\% against 83.5\%). We stopped at iteration 294 and
+froze iteration 160 by the rule of Section~\ref{sec:impl}.
 % src: $A/runs/grpo_moon_a/train_log.jsonl (mean_len); ops/seed_table.py (it240 - it160 on seeds 17/18: -1.58 [-2.83, -0.38]);
 %      $A/runs/val/screen/grpo_moon_a_it{160,240}_sample8192_s17_n600.json
 
@@ -351,8 +344,8 @@ heads~\cite{hydra}: $\text{logits}_k=W_U\big(h_t+\mathrm{MLP}_k([h_t;e(y_{t+1});
 $e(\cdot)$ are the input embeddings of the base token and of the candidates above on the proposed path, and
 $\mathrm{MLP}_k$ has two hidden layers of width 2,048 (10.5, 12.6, 14.7~M parameters) and unit-RMS inputs. The heads
 reuse the frozen $W_U$ (a vocabulary projection per head, as in Medusa~\cite{medusa}, would add 156~M weights each)
-and start with a zero output layer. A Medusa-1 residual block per head is also implemented; in a greedy pilot on the
-original model it reached 68/45/32\% held-out top-1 against 74/59/50\% for hydra heads.
+and start with a zero output layer. Medusa-1 residual heads (also implemented) reached 68/45/32\% held-out top-1 in
+a greedy pilot on the original model, hydra heads 74/59/50\%.
 % src: p2/medusa/heads.py; configs/medusa_hydra.yaml; $A/medusa/pilot_base/heads_{hydra,medusa}/train_metrics.json
 Training data are the backbone's own outputs under the evaluation line (float32, sampled rule with seed 17, cap
 8,192) on the 1,000 Medusa and the 5,153 GRPO problems, 9.9~M tokens; the training command refuses validation and
@@ -382,8 +375,8 @@ The backbone processes $b$ and the tree in one pass on top of the cached prefix,
 child that equals the backbone's rule token after the current node is accepted, and the walk continues; the rule
 token after the last accepted node starts the next round, and the cache keeps only the accepted path. Every
 accepted token is the token AR decoding under the same rule produces, so the output equals the AR output unless
-float32 rounding decides a position. About 300 short greedy runs with pilot heads and two 40-problem sampled runs
-with rehearsal heads were token-identical to AR decoding.
+float32 rounding decides a position. About 300 short greedy runs (pilot heads) and two 40-problem sampled runs
+(rehearsal heads) were token-identical to AR decoding.
 % src: $A/scratch/V2/s10a..s24 (294 greedy runs, 0 differ); $A/medusa/grpo_moon_a_it160/decode_val40{,_gate999}.json (ar_differing_problems 0)
 
 \paragraph{Metrics.}
@@ -397,21 +390,20 @@ $\rho$ with $\gamma_r$ fixed at the policy's depth.
 
 \paragraph{Policy selection.}
 Acceptance is an exact match with rule tokens, so the rule tokens and hidden states of a problem determine every
-round. An offline simulator replays the decoder from the cached validation sequences and evaluates a grid of
-policies without running the backbone (Figure~\ref{fig:frontier}); on 40 validation problems the real decoder gave
-$\rho=91.06$\% and $S_\text{calls}=1.456$ where the simulator predicted 90.93\% and 1.465 (gated chain, gate 0.9).
+round. An offline simulator replays the decoder on cached validation sequences for a grid of policies
+(Figure~\ref{fig:frontier}); on 40 validation problems the real decoder gave $\rho=91.06$\%, $S_\text{calls}=1.456$
+against the simulated 90.93\% and 1.465 (gate 0.9).
 % src: $A/medusa/grpo_moon_a_it160/decode_val40.json vs sweep_val600.json (rehearsal heads); gate 0.999: 99.54 / 1.123 vs 99.63 / 1.129
 The policy was chosen on validation by a rule fixed before the final sweep: among chain policies, the highest $\rho$
 with $S_\text{calls}\ge1.10$ and with each required head (depths 1 and 2) proposing in at least 1\% of the rounds.
-The rule keeps both required heads in use and stops short of gates so strict that the heads would almost never
-propose. It selected a chain over three heads with gate $\lambda_j=0.9995$ (validation: $\rho=99.81$\%,
+It selected a chain over three heads with gate $\lambda_j=0.9995$ (validation: $\rho=99.81$\%,
 $S_\text{calls}=1.143$).
 % src: ops/select_policy.py; $A/medusa/grpo_moon_a_it160/sweep_final_val600.json, policy_final.yaml, policy_final_decision.json
 
 \subsection{Results}
 % src (Table 4): $A/runs/test/sampled/stage2_s17.json summary; AR row: stage1_s17.json
 \begin{table}[t]
-\centering\small
+\centering
 \begin{tabular}{lcccccccc}
 \toprule
 System & Acc. & $\bar T$ & $N$ & $S_\text{calls}$ & $\rho$ & $\rho_1$ & $\rho_2$ & $\rho_3$ \\
@@ -428,18 +420,18 @@ $\rho$ would be 4.5\%. Five problems differ from the AR run.}
 \label{tab:stage2}
 \end{table}
 
-% Figure 3: python report/make_figures.py frontier --sweep "Final heads, 600 validation answers=$A/medusa/grpo_moon_a_it160/sweep_final_val600.json"
+% Figure 3: python report/make_figures.py frontier --sweep "=$A/medusa/grpo_moon_a_it160/sweep_final_val600.json"
 %       --out report/figures/frontier.pdf
 \begin{figure}[t]
 \begin{minipage}[c]{0.49\textwidth}
 \centering
 \includegraphics{figures/frontier.pdf}
 \captionof{figure}{Simulated policies on 600 validation sequences (final heads). Filled: no other policy is at least
-as good in both numbers. Labels: candidates per depth $|$ gate.}
+as good in both numbers; open (dominated): some other policy is. Labels: candidates per depth $|$ gate.}
 \label{fig:frontier}
 \end{minipage}\hfill
 \begin{minipage}[c]{0.49\textwidth}
-\centering\small
+\centering
 \begin{tabular}{llccc}
 \toprule
 Training data & $k$ & Top-1 & Top-4 & Top-16 \\
@@ -463,15 +455,14 @@ token is among its 1, 4 or 16 most probable tokens, given the true previous toke
 On the test set the decoder accepts 289,489 of 290,162 proposed tokens ($\rho=99.77$\%, Table~\ref{tab:stage2}),
 close to the 99.81\% predicted on validation, and needs 2.15~M backbone calls instead of 2.44~M
 ($S_\text{calls}=1.134$). Accuracy is unchanged (80.44\%). Five of 1,319 responses differ from the AR run of the same
-seed; half of the problems were decoded on a second GPU of another model, and a float32 rounding difference at one
-position (most likely a cumulative probability within rounding of $u_t$) changes the rest of the response.
+seed (half of the problems were decoded on another GPU model): a float32 rounding difference at one position, most
+likely a cumulative probability within rounding of $u_t$, changes the rest of the response.
 % src: stage2_s17.json summary (accepted, proposed, N_Medusa, N_AR, ar_differences); shard 0 on RTX 3080: 4 of 660 differ, shard 1 on RTX 3070: 1 of 659
 The gate trades $S_\text{calls}$ for $\rho$ (Figure~\ref{fig:frontier}): without a gate a chain over two heads
 reaches $\rho=53.8$\% at $S_\text{calls}=2.07$, and an ungated tree with 16 candidates at both depths 91.5\% at
-2.83, but every one of its 256 branches would count as a call if branches are counted separately. Sampled tokens are
-harder to predict than greedy ones: on the original model under greedy decoding, pilot heads trained on 1,000
-problems had reached 74/59/50\% top-1, against 65/52/45\% here with the same amount of data (Table~\ref{tab:heads}).
-Six times more training data raised top-1 accuracy by 5--6 points per head.
+2.83, but each of its 256 branches would be a call if branches are counted. Sampled tokens are harder to predict than
+greedy ones (pilot heads on the original model under greedy decoding: 74/59/50\% top-1; here 65/52/45\% with the
+same 1,000 problems); six times more data added 5--6 points per head (Table~\ref{tab:heads}).
 % src: sweep_final_val600.json (d2 c[1,1] no gate: rho 0.5376, S_calls 2.073; d2 c[16,16] no gate: 0.9153, 2.826)
 
 \paragraph{Participation and failure cases.}
@@ -484,8 +475,8 @@ cases where the heads were confident and the sampled token was a different one.
 % src: stage2_s17.json summary (rounds_using_depth [255756, 29412, 4994]; proposed - accepted = 673); round log
 %      stage2_s17.json.rounds.jsonl.gz x result tokens: proposing share 0.211 after </think>, 0.117 before; top base tokens
 %      of proposing rounds "Wait," 8,749, "=" 8,312, ... "Therefore," 5,439, "Alternatively" 5,440 (first 200,000 such rounds)
-Decoding took 25.5~GPU-hours for the test set at batch size 1 (two GPUs, about 70~s per problem), against about 3.4
-hours per AR run in batches; $S_\text{calls}$ counts calls, not time.
+Decoding took 25.5~GPU-hours at batch size 1, an AR run in batches about 3.4~hours; $S_\text{calls}$ counts
+calls, not time.
 % src: stage2_s17.json summary.decode_seconds 91,916; stage1_s17.json meta.wall_sec
 
 % ---------------------------------------------------------------- 0.6 page
@@ -498,29 +489,19 @@ test runs, head training and half of the Medusa test decoding. Python~3.10 (3.12
 PyTorch~2.5.1 (CUDA~12.1), transformers~5.14.1 on both; all package versions are pinned in
 \texttt{requirements.txt}, and the revisions of the base model, GSM8K, MetaMathQA and MiniLM in the code. % src: requirements.txt; meta blocks of the result files (torch, transformers, gpu); lscpu; p2/common/constants.py, p2/data/metamath.py SOURCE, p2/data/neardup.py EMBED_REVISION
 Every random choice of the trainer is a function of the seed and the iteration number, so a resumed run continues
-like an uninterrupted one. % src: p2/grpo/trainer.py (iteration: seed = cfg seed * 1_000_003 + it)
+like an uninterrupted one. Runs on the second machine used a copy of the final code (their recorded code
+version comes from a stale git directory there). % src: p2/grpo/trainer.py (iteration: seed = cfg seed * 1_000_003 + it)
 
-% Every flag below exists in the argparse definition of its module (checked 2026-12-12; README.md has the full list).
-\par\addvspace{.8ex}\noindent
-\begin{minipage}{\textwidth}% one block: the lead-in line and the listing stay on one page
-\textbf{Commands of the submitted system}\hspace{.8em}(after \texttt{pip install -r requirements.txt}; the full list
-with all flags is in \texttt{README.md}):\par
-\scriptsize
-\begin{verbatim}
-S1=$A/exports/it160; M=$A/medusa/it160; RULE="--temperature 0.6 --top-k 20 --top-p 0.95 --seed 17"
-python -m p2.data.make_split && python -m p2.data.metamath && python -m p2.data.leakcheck
-python -m p2.grpo.trainer --config configs/grpo_think_long.yaml     # recipe A: grpo_think.yaml
-python -m p2.grpo.export --checkpoint $A/runs/grpo_think_long/checkpoints/iter_000160.pt --out $S1
-python -m p2.medusa.data --model $S1 --subset medusa --subset train --max-new 8192 $RULE --out $M/train
-python -m p2.medusa.train --cache $M/train --model $S1 --config configs/medusa_hydra.yaml --out $M/heads
-python -m p2.eval.run_eval --model $S1 --subset test --final --protocol sampled --seed $s --out s1_$s.json
-python -m p2.medusa.decode --model $S1 --heads $M/heads --policy configs/policy_final.yaml --subset test \
-       --final --protocol sampled --seed 17 --ar-results s1_17.json --out stage2_s17.json
-\end{verbatim}
-\end{minipage}\par\smallskip\noindent
-Unit tests (408): \texttt{python -m pytest -q}; figures: \texttt{report/make\_figures.py}. The original model's
-test runs ran on the second machine from a copy of the final code (their recorded code version comes from a stale
-git directory in that copy).
+% Module names and options below exist in the argparse definitions (checked 2026-12-12); README.md has every command with all flags.
+\paragraph{Commands.}
+{\raggedright After \texttt{pip install -r requirements.txt}, the submitted system is rebuilt by the modules (\texttt{python -m}, in
+this order) \texttt{p2.data.make\_split}, \texttt{p2.data.metamath}, \texttt{p2.data.leakcheck};
+\texttt{p2.grpo.trainer} with \texttt{configs/grpo\_think\_long.yaml}; \texttt{p2.grpo.export} of iteration 160;
+\texttt{p2.medusa.data} (sampled rule, seed 17, cap 8,192) and \texttt{p2.medusa.train} with
+\texttt{configs/medusa\_hydra.yaml}; \texttt{p2.eval.run\_eval -{}-final -{}-protocol sampled} for seeds 17, 18, 19; and
+\texttt{p2.medusa.decode -{}-final} with \texttt{configs/policy\_final.yaml}. \texttt{README.md} lists every command
+with all its flags.
+Unit tests (408): \texttt{python -m pytest -q}; figures: \texttt{report/make\_figures.py}.\par}
 % src: rsync -nci of p2/ configs/ scripts/ against the copy on the second machine: no difference (2026-12-12)
 
 \paragraph{Cost and logs.}
@@ -532,34 +513,32 @@ generate the training sequences, 57~minutes to train the heads (RTX~3080) and 25
 %      gpu_peak_update_gib max 3.99); grpo_think_a 1-800: 12.5 h; heads_final/train_metrics.json (parameters_per_head
 %      10,490,880 + 12,588,032 + 14,685,184; seconds 3411); logs/moon_queue2.log (cache_train 00:43-02:51, 2.1 h, RTX 3070)
 %      + logs/s2data.log (16:18-00:36, 8.3 h, RTX 3080); stage2_s17.json summary.decode_seconds 91,916
-Every run writes local logs: \texttt{train\_log.jsonl} (per iteration: reward, finished rate, KL estimate, gradient
-norm, learning rate, time, memory), \texttt{val\_log.jsonl}, all sampled completions under \texttt{rollouts/}, the
-head-training loss and every decoding round. The result files contain problem ids, extracted answers, token counts
-and full responses.
+Local logs: \texttt{train\_log.jsonl} (per iteration: reward, finished rate, KL, gradient norm, learning rate,
+time, memory), all rollouts, the head-training loss and every decoding round; result files hold problem ids,
+extracted answers, token counts and responses.
 
 % ---------------------------------------------------------------- 0.3 page
 \section{Sources and reused components}
 % what is original, what is reused (libraries), papers the ideas come from, use of an AI coding assistant.
 \emph{Written for this project:} the GRPO objective and trainer, LoRA, the problem sampler, the generation loop,
 evaluation and parser, the data split and leak check, the Medusa heads and their training, the tree-attention
-decoder, the metrics and the simulator. \emph{Libraries:} PyTorch, Hugging Face transformers (Qwen3 model,
-tokenizer, chat template, cache classes), datasets, huggingface\_hub, scikit-learn, safetensors, NumPy, PyYAML,
-matplotlib, \texttt{all-MiniLM-L6-v2}; no GRPO, PPO, LoRA or Medusa library or example code (TRL and PEFT are not
+decoder, the metrics and the simulator. \emph{Libraries:} PyTorch, transformers (Qwen3 model, tokenizer,
+chat template, caches), datasets, huggingface\_hub, scikit-learn, safetensors, NumPy, PyYAML, matplotlib; no GRPO, PPO, LoRA or Medusa library or example code (TRL and PEFT are not
 installed). \emph{Ideas:} \cite{deepseekmath,drgrpo,dapo,lora,medusa,hydra,specdecpp}, data \cite{gsm8k,metamath}.
 \emph{AI assistance:} the code was written with an AI coding assistant (Claude Code) under the author's direction
 and verified with the unit tests and the checks of Sections~\ref{sec:impl} and~\ref{sec:decode}.
 
 % ---------------------------------------------------------------- 0.4 page
 % Entries checked on 2026-12-07 against arxiv.org (title, authors, id) and openreview.net / proceedings (venue).
-\begin{thebibliography}{99}\footnotesize
+\begin{thebibliography}{99}
 \setlength{\itemsep}{0pt}\setlength{\parsep}{0pt}
 \bibitem{deepseekmath} Z. Shao et al. DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models. arXiv:2402.03300, 2024.
-\bibitem{drgrpo} Z. Liu et al. Understanding R1-Zero-Like Training: A Critical Perspective. COLM 2025 (arXiv:2503.20783).
-\bibitem{dapo} Q. Yu et al. DAPO: An Open-Source LLM Reinforcement Learning System at Scale. NeurIPS 2025 (arXiv:2503.14476).
+\bibitem{drgrpo} Z. Liu et al. Understanding R1-Zero-Like Training: A Critical Perspective. COLM 2025.
+\bibitem{dapo} Q. Yu et al. DAPO: An Open-Source LLM Reinforcement Learning System at Scale. NeurIPS 2025.
 \bibitem{lora} E. J. Hu et al. LoRA: Low-Rank Adaptation of Large Language Models. ICLR 2022.
 \bibitem{medusa} T. Cai et al. Medusa: Simple LLM Inference Acceleration Framework with Multiple Decoding Heads. ICML 2024.
 \bibitem{hydra} Z. Ankner et al. Hydra: Sequentially-Dependent Draft Heads for Medusa Decoding. COLM 2024.
-\bibitem{specdecpp} K. Huang, X. Guo, M. Wang. SpecDec++: Boosting Speculative Decoding via Adaptive Candidate Lengths. COLM 2025 (arXiv:2405.19715).
+\bibitem{specdecpp} K. Huang, X. Guo, M. Wang. SpecDec++: Boosting Speculative Decoding via Adaptive Candidate Lengths. COLM 2025.
 \bibitem{gsm8k} K. Cobbe et al. Training Verifiers to Solve Math Word Problems. arXiv:2110.14168, 2021.
 \bibitem{metamath} L. Yu et al. MetaMath: Bootstrap Your Own Mathematical Questions for Large Language Models. ICLR 2024.
 \bibitem{qwen3} A. Yang et al. Qwen3 Technical Report. arXiv:2505.09388, 2025.
