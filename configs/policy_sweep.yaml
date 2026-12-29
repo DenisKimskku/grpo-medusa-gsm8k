@@ -1,0 +1,15 @@
+# Final validation sweep of the Stage 2 policy (heads trained on the Medusa and GRPO subsets). Chain policies over a
+# range of gates (the candidates of scripts/select_policy.py) plus three reference policies for the report.
+- {max_depth: 2, c_max: [1, 1]}
+- {max_depth: 3, c_max: [1, 1, 1], min_accept: [0.9, 0.9, 0.9]}
+- {max_depth: 3, c_max: [1, 1, 1], min_accept: [0.99, 0.99, 0.99]}
+- {max_depth: 3, c_max: [1, 1, 1], min_accept: [0.995, 0.995, 0.995]}
+- {max_depth: 3, c_max: [1, 1, 1], min_accept: [0.999, 0.999, 0.999]}
+- {max_depth: 3, c_max: [1, 1, 1], min_accept: [0.9995, 0.9995, 0.9995]}
+- {max_depth: 3, c_max: [1, 1, 1], min_accept: [0.9999, 0.9999, 0.9999]}
+- {max_depth: 3, c_max: [1, 1, 1], min_accept: [0.99999, 0.99999, 0.99999]}
+- {max_depth: 2, c_max: [1, 1], min_accept: [0.99, 0.99]}
+- {max_depth: 2, c_max: [1, 1], min_accept: [0.999, 0.999]}
+- {max_depth: 2, c_max: [1, 1], min_accept: [0.9999, 0.9999]}
+- {max_depth: 2, c_max: [16, 16], node_budget: 128}
+- {max_depth: 2, c_max: [16, 16], node_budget: 128, min_accept: [0.9, 0.9]}

@@ -1,7 +1,7 @@
 """Acceptance and call metrics on hand-made round logs (definitions of the assignment, slide "Stage 2 metrics")."""
 import pytest
 
-from p2.medusa.metrics import participation_warnings, rho, rho_j, s_calls, summarize_rounds
+from grpo_medusa.medusa.metrics import participation_warnings, rho, rho_j, s_calls, summarize_rounds
 
 def _round(gamma, k, nodes, leaves, per_depth, q, ended_early=False):
     return dict(gamma=gamma, K=k, nodes=nodes, leaves=leaves, per_depth=per_depth, q=q, ended_early=ended_early)

@@ -1,4 +1,4 @@
-"""SFT warm start (p2/grpo/sft.py) and the trainer's init_lora on the tiny random model (CPU): the SFT gradient is
+"""SFT warm start (grpo_medusa/grpo/sft.py) and the trainer's init_lora on the tiny random model (CPU): the SFT gradient is
 the gradient of the token-mean NLL, the data filter refuses held-out problems, training lowers the loss, checkpoints
 export and warm-start GRPO (also across a resume)."""
 import copy
@@ -12,15 +12,15 @@ import tempfile
 import pytest
 import torch
 
-import p2.grpo.sft as sft
+import grpo_medusa.grpo.sft as sft
 from grpo_helpers import first_token_probs, first_token_reward, make_trainer, naive_generate, read_jsonl, toy_sequences
-from p2.common.constants import ARTIFACTS, REPO_ROOT
-from p2.common.data import load_gsm8k, load_split
-from p2.common.modelio import load_model, load_tokenizer
-from p2.common.prompt import encode_prompt, special_ids
-from p2.common.tiny import make_tiny_model
-from p2.grpo.export import export_merged
-from p2.grpo.lora import inject_lora, lora_enabled
+from grpo_medusa.common.constants import ARTIFACTS, REPO_ROOT
+from grpo_medusa.common.data import load_gsm8k, load_split
+from grpo_medusa.common.modelio import load_model, load_tokenizer
+from grpo_medusa.common.prompt import encode_prompt, special_ids
+from grpo_medusa.common.tiny import make_tiny_model
+from grpo_medusa.grpo.export import export_merged
+from grpo_medusa.grpo.lora import inject_lora, lora_enabled
 
 SPLIT = load_split()
 TRAIN, MEDUSA, VAL = SPLIT["train"][:6], SPLIT["medusa"][0], SPLIT["val"][0]
@@ -107,8 +107,10 @@ def test_select_traces_filters_and_refuses_held_out_problems(tmp_path):
         with pytest.raises(SystemExit, match="refusing"):
             sft.select_traces([second, path])
     # ... and the command exits non-zero before it loads anything
-    done = subprocess.run([sys.executable, "-m", "p2.grpo.sft", "--results", path, "--out", str(tmp_path / "run")],
-                          cwd=REPO_ROOT, capture_output=True, text=True)
+    done = subprocess.run([sys.executable, "-m", "grpo_medusa.grpo.sft", "--results", path, "--out", str(tmp_path / "run")],
+                          cwd=REPO_ROOT, capture_output=True, text=True,     # the package without installing it
+                          env=dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, [str(REPO_ROOT / "src"),
+                                                                                        os.environ.get("PYTHONPATH")]))))
     assert done.returncode != 0 and "refusing" in done.stderr and not (tmp_path / "run").exists()
 
 

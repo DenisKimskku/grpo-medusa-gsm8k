@@ -6,7 +6,7 @@ from collections import Counter
 import numpy as np
 import pytest
 
-from p2.grpo.sampler import ProblemSampler, mixed_group_probability
+from grpo_medusa.grpo.sampler import ProblemSampler, mixed_group_probability
 
 
 def toy_problems(n):

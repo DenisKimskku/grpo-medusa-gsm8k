@@ -1,4 +1,4 @@
-"""The trainer together with its default sampler, p2.common.fastgen: a rollout must be a sample from the policy that
+"""The trainer together with its default sampler, grpo_medusa.common.fastgen: a rollout must be a sample from the policy that
 the loss differentiates, softmax(logits / tau) of the model WITH its LoRA update, both in the prompt pass (stock
 HF modules) and in the lean decode steps.
 
@@ -13,15 +13,15 @@ import pytest
 import torch
 
 from grpo_helpers import QUESTIONS, TAU, first_token_probs, first_token_reward, make_trainer, read_jsonl
-from p2.common.modelio import load_tokenizer
-from p2.common.prompt import encode_prompt
-from p2.common.tiny import make_tiny_model
-from p2.grpo.lora import LoRALinear, lora_enabled
-from p2.grpo.objective import build_microbatches, token_logprobs
+from grpo_medusa.common.modelio import load_tokenizer
+from grpo_medusa.common.prompt import encode_prompt
+from grpo_medusa.common.tiny import make_tiny_model
+from grpo_medusa.grpo.lora import LoRALinear, lora_enabled
+from grpo_medusa.grpo.objective import build_microbatches, token_logprobs
 
-fastgen = pytest.importorskip("p2.common.fastgen")
+fastgen = pytest.importorskip("grpo_medusa.common.fastgen")
 pytestmark = pytest.mark.skipif("lora_factors" not in inspect.getsource(fastgen),
-                                reason="p2.common.fastgen does not apply LoRALinear.lora_factors() yet")
+                                reason="grpo_medusa.common.fastgen does not apply LoRALinear.lora_factors() yet")
 
 
 @pytest.fixture(scope="module")

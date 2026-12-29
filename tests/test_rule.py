@@ -1,14 +1,14 @@
-"""The decoding rule shared by AR evaluation and speculative decoding (p2/common/rule.py)."""
+"""The decoding rule shared by AR evaluation and speculative decoding (grpo_medusa/common/rule.py)."""
 import argparse
 
 import pytest
 import torch
 
 from decoding_helpers import SAMPLED, ar_decode, prompts, tiny_backbone
-from p2.common import fastgen
-from p2.common.modelio import load_tokenizer
-from p2.common.prompt import special_ids
-from p2.common.rule import GREEDY, DecodingRule, add_rule_arguments, protocol_rule, rule_from_args
+from grpo_medusa.common import fastgen
+from grpo_medusa.common.modelio import load_tokenizer
+from grpo_medusa.common.prompt import special_ids
+from grpo_medusa.common.rule import GREEDY, DecodingRule, add_rule_arguments, protocol_rule, rule_from_args
 
 
 def test_description_is_the_text_of_result_files():
@@ -61,7 +61,7 @@ def test_rule_of_a_protocol_entry():
 def test_the_protocol_file_states_its_rules():
     """Every line of the shipped protocol has a rule; the sampled line samples with the seeds it lists."""
     import yaml
-    from p2.common.constants import REPO_ROOT
+    from grpo_medusa.common.constants import REPO_ROOT
     config = yaml.safe_load((REPO_ROOT / "configs" / "eval_protocol.yaml").read_text())
     assert protocol_rule(config["main"]) == protocol_rule(config["fallback"]) == GREEDY
     line = config["sampled"]
@@ -98,7 +98,7 @@ def test_uniform_numbers_depend_on_seed_prompt_and_position_only():
 
 
 def test_reference_loop_equals_the_evaluation_sampler():
-    """The rule, applied token by token, gives what fastgen.generate (the sampler of p2.eval.run_eval) gives with
+    """The rule, applied token by token, gives what fastgen.generate (the sampler of grpo_medusa.eval.run_eval) gives with
     per-prompt random streams: speculative decoding verifies against the same rule."""
     model, ids, n = tiny_backbone().eval(), special_ids(load_tokenizer()), 24
     batch = prompts(3)

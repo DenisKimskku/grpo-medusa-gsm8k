@@ -1,4 +1,4 @@
-"""GPU checks of p2/common/fastgen.py on the real model. Uses problems of the official TRAIN split only.
+"""GPU checks of grpo_medusa/common/fastgen.py on the real model. Uses problems of the official TRAIN split only.
 
   python scripts/check_fastgen.py identity --indices-file dev.json --n 32 --max-new 512
       float32 greedy: fastgen (one cohort / cohorts of 7 / lean=False) against model.generate, token by token;
@@ -11,17 +11,13 @@ dev.json: {"indices": [...]} into the official train split.
 """
 import argparse
 import json
-import os
-import sys
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")   # see the fastgen module docstring
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from p2.common import fastgen
-from p2.common.data import load_gsm8k
-from p2.common.modelio import load_model, load_tokenizer
-from p2.common.prompt import encode_prompt, special_ids
+from grpo_medusa.common import fastgen      # importing the package sets PYTORCH_CUDA_ALLOC_CONF before CUDA starts
+from grpo_medusa.common.data import load_gsm8k
+from grpo_medusa.common.modelio import cap_gpu_memory, load_model, load_tokenizer
+from grpo_medusa.common.prompt import encode_prompt, special_ids
 
 
 def hf_greedy(model, prompts, max_new, sp, batch=16):
@@ -70,8 +66,7 @@ def main():
     sp = special_ids(tok)
     prompts = [encode_prompt(tok, p["question"], thinking=True) for p in problems]
     stop = dict(stop_ids=sp.stop_ids, pad_id=sp.pad_id)
-    total = torch.cuda.get_device_properties(0).total_memory
-    torch.cuda.set_per_process_memory_fraction(min(1.0, args.vram_gib * 2 ** 30 / total))
+    cap_gpu_memory(args.vram_gib)
     torch.cuda.reset_peak_memory_stats()
 
     if args.mode == "bench":

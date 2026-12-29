@@ -19,7 +19,7 @@ policy = {k: best["policy"][k] for k in ("max_depth", "c_max", "min_accept")}
 for k in ("c_max", "min_accept"):
     policy[k] = policy[k][:policy["max_depth"]]
 with open(out, "w") as f:
-    f.write("# Chosen on validation by ops/select_policy.py (rule: " + __doc__.split("Usage")[0].split(":", 1)[1].strip().replace("\n", " ")
+    f.write("# Chosen on validation by scripts/select_policy.py (rule: " + __doc__.split("Usage")[0].split(":", 1)[1].strip().replace("\n", " ")
             + ")\n# sweep: " + sweep + "\n")
     yaml.safe_dump(policy, f, default_flow_style=None, sort_keys=False)
 print(json.dumps(dict(decided=time.strftime("%Y-%m-%d %H:%M:%S"), policy=policy, rho=best["rho"], S_calls=best["S_calls"],

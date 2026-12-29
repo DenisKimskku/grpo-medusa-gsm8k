@@ -5,8 +5,8 @@ import json
 
 import torch
 
-from p2.common.prompt import encode_prompt
-from p2.grpo.trainer import DEFAULTS, Trainer
+from grpo_medusa.common.prompt import encode_prompt
+from grpo_medusa.grpo.trainer import DEFAULTS, Trainer
 
 QUESTIONS = ["What is 2 + 3?", "Tom has 4 apples and eats one. How many are left?",
              "A train travels 60 km in 2 hours. What is its speed?", "How many legs do 3 cats have?"]
@@ -16,7 +16,7 @@ TAU = 0.09      # sharpens the almost uniform tiny model, so that one first toke
 
 
 def naive_generate(model, prompts, max_new, *, greedy, temperature, batch_size, seed, stop_ids, pad_id):
-    """Reference sampling loop with the interface of p2.common.fastgen.generate. No KV cache: the whole model is
+    """Reference sampling loop with the interface of grpo_medusa.common.fastgen.generate. No KV cache: the whole model is
     re-run for every new token. Prompts of equal length (the G copies of a prompt) share a batch: nothing is padded."""
     generator = torch.Generator().manual_seed(seed)
     tokens, finished = [[] for _ in prompts], [False] * len(prompts)

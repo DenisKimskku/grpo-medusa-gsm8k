@@ -1,13 +1,13 @@
-"""CPU tests of p2/common/fastgen.py on the tiny random Qwen3 (2 layers, hidden 64, real tokenizer and vocabulary)."""
+"""CPU tests of grpo_medusa/common/fastgen.py on the tiny random Qwen3 (2 layers, hidden 64, real tokenizer and vocabulary)."""
 import collections
 
 import pytest
 import torch
 
-from p2.common import fastgen
-from p2.common.modelio import load_tokenizer
-from p2.common.prompt import encode_prompt, special_ids
-from p2.common.tiny import make_tiny_model
+from grpo_medusa.common import fastgen
+from grpo_medusa.common.modelio import load_tokenizer
+from grpo_medusa.common.prompt import encode_prompt, special_ids
+from grpo_medusa.common.tiny import make_tiny_model
 
 MAX_NEW = 48
 QUESTIONS = ["What is 2 + 3?",
@@ -190,7 +190,7 @@ class MergedLinear(torch.nn.Module):
 
 
 class FactorLinear(torch.nn.Module):
-    """Stand-in for a wrapper with the lora_factors() hook (the form of p2.grpo.lora.LoRALinear): the update stays
+    """Stand-in for a wrapper with the lora_factors() hook (the form of grpo_medusa.grpo.lora.LoRALinear): the update stays
     in its two factors, forward() computes x W^T + scale * (x A^T) B^T."""
 
     def __init__(self, base, a, b):

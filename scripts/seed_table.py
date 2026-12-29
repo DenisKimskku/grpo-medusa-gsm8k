@@ -2,7 +2,7 @@
 
     python scripts/seed_table.py <directory> <reference> <system> [<system> ...]
 
-Reads <directory>/<name>_s<seed>.json (result files of p2.eval.run_eval) for every seed that exists for a name.
+Reads <directory>/<name>_s<seed>.json (result files of grpo_medusa.eval.run_eval) for every seed that exists for a name.
 For a seed that both a system and the reference have: problems gained and lost and the paired difference; over all
 shared seeds: the mean difference with a 95% bootstrap interval over problems (the per-problem mean over seeds is
 resampled, so problems, not seeds, are the unit).

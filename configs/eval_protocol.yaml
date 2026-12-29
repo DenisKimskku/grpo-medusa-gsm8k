@@ -32,7 +32,7 @@ fallback:                  # non-thinking line, trained with the same GRPO code
   dtype: float32
   batch_size: 32
 
-parser: lenient            # p2/common/answer.py; strict ("#### <number>" only) accuracy is reported next to it
+parser: lenient            # grpo_medusa/common/answer.py; strict ("#### <number>" only) accuracy is reported next to it
 
 # Reported for transparency, never used to pick the cap: accuracy when a response is cut after N generated tokens.
 # This is free: the first N tokens of a run are the N-token run (greedy decoding; sampled decoding too, because the

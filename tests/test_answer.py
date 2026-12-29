@@ -1,6 +1,6 @@
 import pytest
 
-from p2.common.answer import extract_answer, find_numbers, format_number, gold_answer, is_correct
+from grpo_medusa.common.answer import extract_answer, find_numbers, format_number, gold_answer, is_correct
 
 CASES = [
     # text, value, rule

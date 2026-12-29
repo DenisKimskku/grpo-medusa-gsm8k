@@ -2,12 +2,12 @@
 the plain AR reference (greedy, or under a sampled decoding rule), and heads with scripted behaviour."""
 import torch
 
-from p2.common.modelio import load_tokenizer
-from p2.common.prompt import encode_prompt
-from p2.common.rule import GREEDY, DecodingRule
-from p2.common.tiny import make_tiny_model
-from p2.medusa.heads import MedusaHeads
-from p2.medusa.policy import PolicyConfig
+from grpo_medusa.common.modelio import load_tokenizer
+from grpo_medusa.common.prompt import encode_prompt
+from grpo_medusa.common.rule import GREEDY, DecodingRule
+from grpo_medusa.common.tiny import make_tiny_model
+from grpo_medusa.medusa.heads import MedusaHeads
+from grpo_medusa.medusa.policy import PolicyConfig
 
 POLICIES = {
     "chain2": PolicyConfig(2, [1, 1]),

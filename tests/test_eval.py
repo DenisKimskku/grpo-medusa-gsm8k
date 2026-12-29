@@ -1,15 +1,15 @@
-"""CPU tests of the evaluation command (p2/eval/run_eval.py) and of the paired comparison (p2/eval/compare.py)."""
+"""CPU tests of the evaluation command (grpo_medusa/eval/run_eval.py) and of the paired comparison (grpo_medusa/eval/compare.py)."""
 import sys
 
 import numpy as np
 import pytest
 
-from p2.common.modelio import load_tokenizer
-from p2.common.prompt import decode_completion, special_ids
-from p2.common.results import read_results, write_results
-from p2.common.tiny import make_tiny_model
-from p2.eval import compare
-from p2.eval.run_eval import accuracy_by_cap, build_parser, evaluate, run_settings
+from grpo_medusa.common.modelio import load_tokenizer
+from grpo_medusa.common.prompt import decode_completion, special_ids
+from grpo_medusa.common.results import read_results, write_results
+from grpo_medusa.common.tiny import make_tiny_model
+from grpo_medusa.eval import compare
+from grpo_medusa.eval.run_eval import accuracy_by_cap, build_parser, evaluate, run_settings
 
 
 @pytest.fixture(scope="module")
@@ -93,8 +93,8 @@ def test_compare_command(tmp_path, monkeypatch, capsys):
 def test_run_settings_follow_the_protocol_line_and_name_what_overrides_it():
     """What a result file calls a protocol run: no overrides. Options that change the line are named."""
     import yaml
-    from p2.common.constants import REPO_ROOT
-    from p2.common.rule import GREEDY, DecodingRule
+    from grpo_medusa.common.constants import REPO_ROOT
+    from grpo_medusa.common.rule import GREEDY, DecodingRule
     config = yaml.safe_load((REPO_ROOT / "configs" / "eval_protocol.yaml").read_text())
 
     def settings(protocol, *options):
@@ -121,14 +121,14 @@ def test_run_settings_follow_the_protocol_line_and_name_what_overrides_it():
 
 @pytest.fixture
 def command(tmp_path, monkeypatch):
-    """`python -m p2.eval.run_eval` on the tiny model without a GPU: the CUDA bookkeeping of main() is replaced, the
+    """`python -m grpo_medusa.eval.run_eval` on the tiny model without a GPU: the CUDA bookkeeping of main() is replaced, the
     protocol file is a small one with a greedy line and a sampled line. Returns a function that runs the command and
     returns the result file."""
     import types
 
     import torch
 
-    from p2.eval import run_eval
+    from grpo_medusa.eval import run_eval
     model = make_tiny_model()
     problems = [problem(i, g) for i, g in enumerate([3, 12, 40, 7])]
     (tmp_path / "configs").mkdir()
@@ -137,9 +137,10 @@ def command(tmp_path, monkeypatch):
         "sampled: {thinking: true, decoding: sample, temperature: 1.0, top_k: 20, top_p: 0.95, seeds: [5, 6],\n"
         "          max_new_tokens: 10, dtype: float32, quantum: 4}\n"
         "cap_sensitivity: [4, 8, 16]\n")
-    monkeypatch.setattr(run_eval, "REPO_ROOT", tmp_path)
+    from grpo_medusa.common import data, protocol
+    monkeypatch.setattr(protocol, "PROTOCOL_FILE", tmp_path / "configs" / "eval_protocol.yaml")
     monkeypatch.setattr(run_eval, "load_model", lambda path, dtype: model)
-    monkeypatch.setattr(run_eval, "get_problems", lambda subset, limit=None: problems[:limit] if limit else problems)
+    monkeypatch.setattr(data, "get_problems", lambda subset, limit=None: problems[:limit] if limit else problems)
     monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", lambda fraction: None)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: types.SimpleNamespace(total_memory=8 * 2 ** 30))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 0)
@@ -154,7 +155,7 @@ def command(tmp_path, monkeypatch):
 
 
 def test_command_under_a_greedy_and_a_sampled_protocol_line(command, tok):
-    from p2.common.rule import DecodingRule
+    from grpo_medusa.common.rule import DecodingRule
     greedy = command("greedy", "--protocol", "main")
     meta = greedy["meta"]
     assert (meta["decoding"], meta["random_streams"], meta["overrides"], meta["quantum"]) == ("greedy", None, [], None)

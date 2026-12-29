@@ -1,5 +1,0 @@
-# Chosen on validation by scripts/select_policy.py (rule: among chain policies (one candidate per depth) of the validation sweep, the highest rho such that S_calls >= 1.10 and each required head (depths 1 and 2) proposes in at least 1% of the rounds. Ties: higher S_calls, then fewer heads.)
-# sweep: python -m p2.medusa.simulate ... --policies configs/policy_grid_final.yaml --limit 600 (validation cache)
-max_depth: 3
-c_max: [1, 1, 1]
-min_accept: [0.9995, 0.9995, 0.9995]

@@ -1,0 +1,12 @@
+# Proposal policy of the speculative decoder: the fields of grpo_medusa.medusa.policy.PolicyConfig.
+# In the per-depth lists, entry j belongs to head j, i.e. to the token j positions after the base token.
+# This file is the plain chain: every round proposes the most likely token of head 1 and, below it, of head 2.
+max_depth: 2            # heads used
+c_max: [1, 1]           # candidates per node at depth 1, 2
+# Optional fields, shown with their defaults:
+# mass: [1.0, 1.0]        add candidates until they cover this much of the head's probability (at most c_max;
+#                         1.0 = always c_max candidates)
+# min_accept: [0.0, 0.0]  propose depth j in a round only if the estimated probability that the round accepts it
+#                         (the summed path probability of the candidates at depth j) reaches this value
+# node_budget: 64         most candidate tokens per round
+# calibrator: null        JSON file written by `python -m grpo_medusa.medusa.simulate --fit-calibrator`

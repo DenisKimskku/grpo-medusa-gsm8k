@@ -5,8 +5,8 @@ import json
 import numpy as np
 import pytest
 
-from p2.medusa.metrics import round_record
-from p2.medusa.policy import PolicyConfig, accepted_path, build_tree, fit_calibrator, load_policy
+from grpo_medusa.medusa.metrics import round_record
+from grpo_medusa.medusa.policy import PolicyConfig, accepted_path, build_tree, fit_calibrator, load_policy
 
 BASE = 10
 # Head 1: one row (the only path is the base token). Head 2: one row per depth-1 candidate, i.e. row r belongs to

@@ -1,14 +1,14 @@
-"""Pre-pass (p2/grpo/prepass.py) on the tiny model: output files, resume, hand-over to the sampler, LoRA checkpoint."""
+"""Pre-pass (grpo_medusa/grpo/prepass.py) on the tiny model: output files, resume, hand-over to the sampler, LoRA checkpoint."""
 import json
 
 import pytest
 import torch
 
 from grpo_helpers import PROBLEMS, first_token_probs, first_token_reward, make_trainer, naive_generate, read_jsonl
-from p2.common.modelio import load_tokenizer
-from p2.common.tiny import make_tiny_model
-from p2.grpo.lora import lora_state_dict
-from p2.grpo.prepass import prepass
+from grpo_medusa.common.modelio import load_tokenizer
+from grpo_medusa.common.tiny import make_tiny_model
+from grpo_medusa.grpo.lora import lora_state_dict
+from grpo_medusa.grpo.prepass import prepass
 
 
 @pytest.fixture(scope="module")

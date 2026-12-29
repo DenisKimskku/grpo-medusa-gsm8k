@@ -7,14 +7,14 @@ import pytest
 import torch
 import yaml
 
-import p2.grpo.trainer as trainer_module
+import grpo_medusa.grpo.trainer as trainer_module
 from grpo_helpers import (PROBLEMS, TAU, first_token_probs, first_token_reward, make_trainer, naive_generate,
                           naive_logprobs, read_jsonl, rollouts, scripted_generate, toy_sequences)
-from p2.common.constants import REPO_ROOT
-from p2.common.modelio import load_tokenizer
-from p2.common.prompt import encode_prompt
-from p2.common.tiny import make_tiny_model
-from p2.grpo.trainer import DEFAULTS, STAT_KEYS, load_config
+from grpo_medusa.common.constants import REPO_ROOT
+from grpo_medusa.common.modelio import load_tokenizer
+from grpo_medusa.common.prompt import encode_prompt
+from grpo_medusa.common.tiny import make_tiny_model
+from grpo_medusa.grpo.trainer import DEFAULTS, STAT_KEYS, load_config
 
 
 @pytest.fixture(scope="module")
@@ -267,11 +267,13 @@ def test_validation_accuracy_and_best_checkpoint(base, tok, tmp_path):
     assert best["iteration"] == 2 and best["best_val"] == pytest.approx(2 / 3) == last["best_val"]
 
 
-@pytest.mark.parametrize("name,thinking,eval_cap", [("grpo_think", True, 4096), ("grpo_nothink", False, 1024)])
-def test_shipped_configs(name, thinking, eval_cap):
+@pytest.mark.parametrize("path,name,thinking,eval_cap", [("grpo.yaml", "grpo_think_long", True, 4096),
+                                                         ("ablations/grpo_recipe_a.yaml", "grpo_think", True, 4096),
+                                                         ("ablations/grpo_nothink.yaml", "grpo_nothink", False, 1024)])
+def test_shipped_configs(path, name, thinking, eval_cap):
     """The shipped configs load, set every key explicitly, and validate under the evaluation protocol of their mode.
     (Hyper-parameter values are tuned on validation and deliberately not pinned here.)"""
-    cfg = load_config(REPO_ROOT / "configs" / f"{name}.yaml")
+    cfg = load_config(REPO_ROOT / "configs" / path)
     assert set(cfg) == set(DEFAULTS) and cfg["name"] == name
     assert cfg["adv_norm"] in ("mean", "std") and cfg["length_norm"] in ("token", "sequence")
     protocol = yaml.safe_load((REPO_ROOT / "configs" / "eval_protocol.yaml").read_text())

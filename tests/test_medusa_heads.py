@@ -5,8 +5,8 @@ import pytest
 import torch
 from safetensors.torch import load_file
 
-from p2.common.tiny import make_tiny_model
-from p2.medusa.heads import MedusaHeads, count_parameters, load_heads, save_heads
+from grpo_medusa.common.tiny import make_tiny_model
+from grpo_medusa.medusa.heads import MedusaHeads, count_parameters, load_heads, save_heads
 
 ARCHS = ("medusa", "hydra")
 WIDTH = 48

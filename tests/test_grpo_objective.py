@@ -1,6 +1,6 @@
 """The GRPO math: reward, advantages, per-token loss, chunked log-probs and the two-stage gradient (CPU, tiny model).
 
-Every model-based check compares p2/grpo/objective.py with an independent reference written here: one unpadded
+Every model-based check compares grpo_medusa/grpo/objective.py with an independent reference written here: one unpadded
 sequence at a time, full logits, log_softmax(logits / tau), plain autograd.
 """
 import copy
@@ -9,9 +9,9 @@ import math
 import pytest
 import torch
 
-from p2.common.tiny import make_tiny_model
-from p2.grpo.lora import LoRALinear, inject_lora, lora_enabled
-from p2.grpo.objective import (accumulate_gradients, answer_reward, build_microbatches, group_advantages,
+from grpo_medusa.common.tiny import make_tiny_model
+from grpo_medusa.grpo.lora import LoRALinear, inject_lora, lora_enabled
+from grpo_medusa.grpo.objective import (accumulate_gradients, answer_reward, build_microbatches, group_advantages,
                                grpo_token_loss, pack_microbatches, token_logprobs)
 
 PAD, TAU, BUDGET = 151643, 0.7, 40

@@ -8,10 +8,10 @@ import torch
 
 from decoding_helpers import (POLICIES, SAMPLED, ScriptedHeads, ar_decode, greedy_ar, prompts, random_heads, sometimes,
                               tiny_backbone)
-from p2.medusa import decode
-from p2.medusa.decode import commit, speculative_decode, tree_forward
-from p2.medusa.metrics import rho
-from p2.medusa.policy import PolicyConfig, Tree
+from grpo_medusa.medusa import decode
+from grpo_medusa.medusa.decode import commit, speculative_decode, tree_forward
+from grpo_medusa.medusa.metrics import rho
+from grpo_medusa.medusa.policy import PolicyConfig, Tree
 
 N = 32                                                       # length of the reference continuation
 

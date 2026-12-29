@@ -10,16 +10,16 @@ import torch
 
 from decoding_helpers import (POLICIES, QUESTIONS, SAMPLED, ScriptedHeads, ar_decode, greedy_ar, prompts,
                               random_heads, sometimes, tiny_backbone)
-from p2.common.constants import REPO_ROOT
-from p2.common.rule import GREEDY
-from p2.common.modelio import load_tokenizer, weights_fingerprint
-from p2.medusa import simulate as simulate_module
-from p2.medusa.data import build_cache, open_cache
-from p2.medusa.decode import head_candidates, speculative_decode
-from p2.medusa.heads import save_heads
-from p2.medusa.metrics import summarize_rounds
-from p2.medusa.policy import PolicyConfig
-from p2.medusa.simulate import (TABLE_HEADER, compare_logs, fit_calibrators, grid_configs, load_sequences,
+from grpo_medusa.common.constants import REPO_ROOT
+from grpo_medusa.common.rule import GREEDY
+from grpo_medusa.common.modelio import load_tokenizer, weights_fingerprint
+from grpo_medusa.medusa import simulate as simulate_module
+from grpo_medusa.medusa.data import build_cache, open_cache
+from grpo_medusa.medusa.decode import head_candidates, speculative_decode
+from grpo_medusa.medusa.heads import save_heads
+from grpo_medusa.medusa.metrics import summarize_rounds
+from grpo_medusa.medusa.policy import PolicyConfig
+from grpo_medusa.medusa.simulate import (TABLE_HEADER, compare_logs, fit_calibrators, grid_configs, load_sequences,
                                 require_training_pool, simulate, sweep, sweep_cache, table_line)
 
 N = 24
@@ -202,7 +202,7 @@ def test_calibrators_fitted_from_a_log_drive_the_gate(setup):
 
 
 def test_float16_cache_directory(setup, tmp_path):
-    """The simulator on a cache directory in the layout of p2/medusa/data.py (float16 rows)."""
+    """The simulator on a cache directory in the layout of grpo_medusa/medusa/data.py (float16 rows)."""
     model, prompt_list, sequences, heads = setup
     hidden = torch.cat([h for _, h in sequences]).numpy().astype(np.float16)
     hidden.tofile(tmp_path / "hidden.f16")
@@ -266,17 +266,26 @@ def test_policies_from_a_grid_or_from_a_list(tmp_path):
 
 
 def test_the_example_policy_file_loads():
-    configs = grid_configs(str(REPO_ROOT / "configs" / "policy_grid.yaml"))
+    configs = grid_configs(str(REPO_ROOT / "configs" / "ablations" / "policy_grid.yaml"))
     assert configs[0].min_accept == [0.0, 0.0, 0.0]          # the first policy has no gate (calibrator fit)
     shapes = {(tuple(c.c_max[:c.max_depth]), c.node_budget, c.min_accept[0]) for c in configs}
     assert {((16, 7), 64, 0.0), ((16, 7), 64, 0.9), ((16, 16), 128, 0.0), ((16, 16), 128, 0.9)} <= shapes
     assert {((1, 1), 64, 0.0), ((1, 1, 1), 64, 0.999), ((3, 2, 2), 64, 0.9)} <= shapes and len(configs) == 20
 
 
+def test_the_submitted_policy_files_load():
+    """configs/policy.yaml (the submitted gated chain) and the final sweep it was selected from."""
+    from grpo_medusa.medusa.policy import load_policy
+    submitted = load_policy(str(REPO_ROOT / "configs" / "policy.yaml"))
+    assert (submitted.max_depth, submitted.c_max, submitted.min_accept) == (3, [1, 1, 1], [0.9995] * 3)
+    sweep = grid_configs(str(REPO_ROOT / "configs" / "policy_sweep.yaml"))
+    assert any((c.max_depth, c.c_max, c.min_accept) == (3, [1, 1, 1], [0.9995] * 3) for c in sweep)
+
+
 @pytest.fixture
 def command(setup, tmp_path, monkeypatch):
-    """Everything `python -m p2.medusa.simulate` needs, on the tiny model: caches written by p2.medusa.data (one of
-    training-pool problems, one of validation problems), a heads folder as written by p2.medusa.train, a policy file.
+    """Everything `python -m grpo_medusa.medusa.simulate` needs, on the tiny model: caches written by grpo_medusa.medusa.data (one of
+    training-pool problems, one of validation problems), a heads folder as written by grpo_medusa.medusa.train, a policy file.
     Returns a function that runs the command with extra arguments."""
     model, _, sequences, _ = setup
     problems = [dict(id=f"toy-{i}", question=q) for i, q in enumerate(QUESTIONS[:2])]

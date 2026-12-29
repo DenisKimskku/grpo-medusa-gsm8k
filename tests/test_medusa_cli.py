@@ -11,13 +11,13 @@ import torch
 
 from decoding_helpers import (QUESTIONS, SAMPLED, ScriptedHeads, ar_decode, greedy_ar, prompts, random_heads, sometimes,
                               tiny_backbone)
-from p2.common.modelio import load_tokenizer, weights_fingerprint
-from p2.common.prompt import decode_completion, special_ids
-from p2.common.results import read_results, score_completion, write_results
-from p2.common.rule import DecodingRule
-from p2.medusa import decode
-from p2.medusa.heads import save_heads
-from p2.medusa.policy import PolicyConfig
+from grpo_medusa.common.modelio import load_tokenizer, weights_fingerprint
+from grpo_medusa.common.prompt import decode_completion, special_ids
+from grpo_medusa.common.results import read_results, score_completion, write_results
+from grpo_medusa.common.rule import DecodingRule
+from grpo_medusa.medusa import decode
+from grpo_medusa.medusa.heads import save_heads
+from grpo_medusa.medusa.policy import PolicyConfig
 
 N = 20
 CFG = PolicyConfig(2, [2, 2])
@@ -41,7 +41,7 @@ def run(setup, out, cfg=CFG, n_problems=3, **kwargs):
 
 
 def ar_file(setup, path, token_lists, n_problems=3, **meta):
-    """An AR result file in the layout of p2.eval.run_eval."""
+    """An AR result file in the layout of grpo_medusa.eval.run_eval."""
     model, tok, heads, problems, _ = setup
     ids = special_ids(tok)
     rows = [dict(score_completion(p, t, False, decode_completion(tok, t), ids.think_close), tokens=t)
@@ -158,7 +158,7 @@ def test_warning_when_a_required_head_never_takes_part(setup, tmp_path, capsys):
 
 
 def test_heads_must_belong_to_the_backbone(tmp_path):
-    record = dict(caches=[dict(fingerprint="abc"), dict(fingerprint="abc")])           # written by p2.medusa.train
+    record = dict(caches=[dict(fingerprint="abc"), dict(fingerprint="abc")])           # written by grpo_medusa.medusa.train
     (tmp_path / "train_metrics.json").write_text(json.dumps(record))
     decode.check_heads_backbone(str(tmp_path), "abc")                        # trained on this backbone: fine
     with pytest.raises(SystemExit, match="trained on another backbone"):
@@ -169,8 +169,8 @@ def test_heads_must_belong_to_the_backbone(tmp_path):
 
 @pytest.fixture
 def command(setup, tmp_path, monkeypatch):
-    """Everything `python -m p2.medusa.decode` needs, on the tiny model: a protocol file, a heads folder as written
-    by p2.medusa.train, a policy file. Returns a function that runs the command with extra arguments."""
+    """Everything `python -m grpo_medusa.medusa.decode` needs, on the tiny model: a protocol file, a heads folder as written
+    by grpo_medusa.medusa.train, a policy file. Returns a function that runs the command with extra arguments."""
     model, tok, _, problems, _ = setup
     (tmp_path / "configs").mkdir()
     (tmp_path / "configs" / "eval_protocol.yaml").write_text(
@@ -182,9 +182,10 @@ def command(setup, tmp_path, monkeypatch):
     record = dict(caches=[dict(fingerprint=weights_fingerprint(model))])
     (heads_dir / "train_metrics.json").write_text(json.dumps(record))
     (tmp_path / "policy.yaml").write_text("max_depth: 2\nc_max: [2, 2]\n")
-    monkeypatch.setattr(decode, "REPO_ROOT", tmp_path)
+    from grpo_medusa.common import data, protocol
+    monkeypatch.setattr(protocol, "PROTOCOL_FILE", tmp_path / "configs" / "eval_protocol.yaml")
     monkeypatch.setattr(decode, "load_model", lambda path, dtype, device: model)
-    monkeypatch.setattr(decode, "get_problems", lambda subset, limit=None: problems[:limit] if limit else problems)
+    monkeypatch.setattr(data, "get_problems", lambda subset, limit=None: problems[:limit] if limit else problems)
 
     def call(*extra, subset=("--subset", "val"), protocol="toy"):
         monkeypatch.setattr(sys, "argv", ["decode", "--model", "tiny", "--heads", str(heads_dir), "--policy",
@@ -212,7 +213,7 @@ def test_command_with_a_sampled_rule_and_another_token_limit(command, setup, tmp
     command("--limit", "2", "--max-new", "10", "--temperature", str(SAMPLED.temperature), "--top-k",
             str(SAMPLED.top_k), "--top-p", str(SAMPLED.top_p), "--seed", str(SAMPLED.seed))
     result = read_results(str(tmp_path / "out.json"))
-    meta = result["meta"]                                    # stated as p2.eval.run_eval states a sampled run
+    meta = result["meta"]                                    # stated as grpo_medusa.eval.run_eval states a sampled run
     assert (meta["decoding"], meta["random_streams"], meta["max_new_tokens"]) == (SAMPLED.describe(), "per problem", 10)
     for r, prompt in zip(result["results"], prompts(2)):     # the command's output is the sampled AR output
         assert r["tokens"] == ar_decode(setup[0], prompt, 10, rule=SAMPLED)[0] != greedy_ar(setup[0], prompt, 10)[0]

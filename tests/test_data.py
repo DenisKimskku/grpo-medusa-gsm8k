@@ -1,4 +1,4 @@
-"""p2.data: the stored split, cluster assignment, the near-duplicate rule, the leak checker, the MetaMathQA helpers.
+"""grpo_medusa.data: the stored split, cluster assignment, the near-duplicate rule, the leak checker, the MetaMathQA helpers.
 CPU only; needs the cached GSM8K dataset and the small MiniLM encoder."""
 import json
 import re
@@ -6,10 +6,10 @@ import re
 import numpy as np
 import pytest
 
-from p2.common.constants import SPLIT_FILE
-from p2.common.data import get_problems, load_gsm8k
-from p2.data import leakcheck, metamath, neardup
-from p2.data.make_split import N_MEDUSA, N_VAL, assign_clusters, connected_components, forced_val
+from grpo_medusa.common.constants import SPLIT_FILE
+from grpo_medusa.common.data import get_problems, load_gsm8k
+from grpo_medusa.data import leakcheck, metamath, neardup
+from grpo_medusa.data.make_split import N_MEDUSA, N_VAL, assign_clusters, connected_components, forced_val
 
 N_TRAIN, N_TEST = 7473, 1319        # sizes of the official GSM8K splits
 

@@ -8,13 +8,13 @@ import pytest
 import torch
 from safetensors.torch import load_file
 
-from p2.common.modelio import load_tokenizer, weights_fingerprint
-from p2.common.prompt import encode_prompt
-from p2.common.rule import DecodingRule
-from p2.common.tiny import make_tiny_model
-from p2.medusa.data import build_cache, forward_hidden, length_batches, open_cache
-from p2.medusa.heads import MedusaHeads, load_heads
-from p2.medusa.train import Rows, epoch_pools, evaluate_heads, learning_rate, split_rows, train_heads
+from grpo_medusa.common.modelio import load_tokenizer, weights_fingerprint
+from grpo_medusa.common.prompt import encode_prompt
+from grpo_medusa.common.rule import DecodingRule
+from grpo_medusa.common.tiny import make_tiny_model
+from grpo_medusa.medusa.data import build_cache, forward_hidden, length_batches, open_cache
+from grpo_medusa.medusa.heads import MedusaHeads, load_heads
+from grpo_medusa.medusa.train import Rows, epoch_pools, evaluate_heads, learning_rate, split_rows, train_heads
 
 QUESTIONS = ["Tom has 3 apples and buys 4 more. How many apples does he have?",
              "A train travels 60 miles per hour for 2 hours. How far does it go?",
@@ -48,7 +48,7 @@ def model():
 
 @torch.no_grad()
 def greedy_generate(model, prompts, max_new, **_):
-    """Stand-in for p2.common.fastgen.generate: a greedy loop without a key/value cache. Sequence i is cut after
+    """Stand-in for grpo_medusa.common.fastgen.generate: a greedy loop without a key/value cache. Sequence i is cut after
     max_new - 2 i tokens, as if a stop token had ended it, so that the cache holds sequences of different lengths."""
     out = []
     for i, prompt in enumerate(prompts):
@@ -116,7 +116,7 @@ def test_cache_rows_predict_their_tokens(cache, model, tok):
 
 
 def result_file(path, rows, **meta):
-    """A file in the layout of p2/common/results.py with the meta block p2.eval.run_eval writes for a greedy run."""
+    """A file in the layout of grpo_medusa/common/results.py with the meta block grpo_medusa.eval.run_eval writes for a greedy run."""
     with open(path, "w") as f:
         json.dump(dict(meta=dict(dict(decoding="greedy", thinking=True, max_new_tokens=MAX_NEW), **meta), summary={},
                        results=rows), f)
@@ -221,7 +221,7 @@ SAMPLED = DecodingRule(temperature=0.02, top_k=20, top_p=0.95, seed=3)
 
 @torch.no_grad()
 def sampled_generate(model, prompts, max_new, *, greedy, temperature, top_k, top_p, seed, row_streams, **_):
-    """Stand-in for p2.common.fastgen.generate under a sampled rule: token t of a prompt is decided by the uniform
+    """Stand-in for grpo_medusa.common.fastgen.generate under a sampled rule: token t of a prompt is decided by the uniform
     number of (seed, prompt, t). Sequence i is cut after max_new - 2 i tokens, like greedy_generate."""
     assert not greedy and row_streams
     rule, out = DecodingRule(temperature, top_k, top_p, seed), []

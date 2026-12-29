@@ -8,11 +8,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from p2.common.constants import ARTIFACTS
-from p2.common.modelio import load_model, load_tokenizer
-from p2.common.tiny import make_tiny_model
-from p2.grpo.export import export_merged
-from p2.grpo.lora import TARGETS, LoRALinear, inject_lora, load_lora, lora_enabled, lora_state_dict
+from grpo_medusa.common.constants import ARTIFACTS
+from grpo_medusa.common.modelio import load_model, load_tokenizer
+from grpo_medusa.common.tiny import make_tiny_model
+from grpo_medusa.grpo.export import export_merged
+from grpo_medusa.grpo.lora import TARGETS, LoRALinear, inject_lora, load_lora, lora_enabled, lora_state_dict
 
 
 @pytest.fixture(scope="module")

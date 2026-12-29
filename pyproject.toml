@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grpo-medusa"
+version = "1.0.0"
+description = "GRPO for GSM8K reasoning and lossless Medusa speculative decoding on Qwen3-0.6B, on one 8 GB GPU"
+readme = "README.md"
+requires-python = ">=3.10"
+# Exact versions of the reported runs: requirements.txt (CUDA 12.1 wheels).
+dependencies = [
+    "torch>=2.5",
+    "transformers==5.14.1",
+    "datasets>=5.0",
+    "huggingface_hub",
+    "safetensors",
+    "numpy",
+    "scikit-learn",
+    "pyyaml",
+]
+
+[project.optional-dependencies]
+report = ["matplotlib"]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "tests"]
+testpaths = ["tests"]
